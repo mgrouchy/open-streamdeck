@@ -33,6 +33,43 @@ pub fn image_reports(key: usize, jpeg: &[u8]) -> impl Iterator<Item = [u8; REPOR
     })
 }
 
+// A plugin's stdout, cut into lines as chunks arrive.
+#[derive(Default)]
+pub struct Lines {
+    pending: Vec<u8>,
+    // The rest of an oversized line is still arriving and must be skipped.
+    overflow: bool,
+}
+
+impl Lines {
+    // The newest complete line in everything received so far, if a line ended in this
+    // chunk. Older lines are dropped: their faces were never shown.
+    pub fn push(&mut self, chunk: &[u8]) -> Option<String> {
+        self.pending.extend_from_slice(chunk);
+        let Some(end) = self.pending.iter().rposition(|b| *b == b'\n') else {
+            // Unrelated output, such as a tool's long reply, is discarded and never
+            // closes the pipe: that would kill the plugin mid-action.
+            if self.pending.len() > 4096 {
+                self.pending.clear();
+                self.overflow = true;
+            }
+            return None;
+        };
+        let complete = &self.pending[..=end];
+        let start = if std::mem::take(&mut self.overflow) {
+            complete.iter().position(|b| *b == b'\n').unwrap_or(end) + 1
+        } else {
+            0
+        };
+        let line = String::from_utf8_lossy(&complete[start..])
+            .lines()
+            .next_back()
+            .map(str::to_owned);
+        self.pending.drain(..=end);
+        line
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +108,34 @@ mod tests {
         assert_eq!(pages[1][..9], [2, 7, 14, 1, 1, 0, 1, 0, 42]);
         assert!(pages[1][9..].iter().all(|&b| b == 0));
         assert_eq!(image_reports(0, &data[..PAYLOAD]).next().unwrap()[3], 1);
+    }
+
+    #[test]
+    fn lines_yield_only_the_newest_complete_line() {
+        let mut lines = Lines::default();
+        assert_eq!(lines.push(b"image a"), None);
+        assert_eq!(
+            lines.push(b".jpg\nimage b.jpg\r\nimage c").as_deref(),
+            Some("image b.jpg")
+        );
+        assert_eq!(lines.push(b".jpg\n").as_deref(), Some("image c.jpg"));
+        assert_eq!(lines.push(b"image\n\n").as_deref(), Some(""));
+        assert_eq!(lines.push(b"\xffimage\n").as_deref(), Some("\u{fffd}image"));
+    }
+
+    #[test]
+    fn lines_skip_the_rest_of_an_oversized_line() {
+        let mut lines = Lines::default();
+        assert_eq!(lines.push(&[b'x'; 4096]), None);
+        assert_eq!(lines.push(b"x"), None);
+        assert!(lines.pending.is_empty() && lines.overflow);
+        assert_eq!(lines.push(b"still the long line\n"), None);
+        assert!(!lines.overflow);
+        assert_eq!(lines.push(b"image\n").as_deref(), Some("image"));
+        lines.push(&[b'x'; 4097]);
+        assert_eq!(
+            lines.push(b"tail\nimage a.jpg\n").as_deref(),
+            Some("image a.jpg")
+        );
     }
 }

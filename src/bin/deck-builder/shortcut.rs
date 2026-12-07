@@ -1,8 +1,7 @@
 use super::{
-    help,
+    describe, graphics, help,
+    list::{Layout, List, Routed, TOP, filter_hint},
     model::Key,
-    picker::{Layout, List, TOP, filter_hint},
-    screen::{frame, short},
     terminal::{self, Event, Terminal},
     theme::*,
 };
@@ -62,7 +61,7 @@ impl Chooser {
         Self {
             names,
             key: n,
-            replaces: (!key.args.is_empty()).then(|| key.caption()),
+            replaces: (!key.args.is_empty()).then(|| describe::caption(key)),
             current,
             list: List::at(cursor),
         }
@@ -80,30 +79,18 @@ impl Chooser {
             let l = Layout::new();
             let start = self.list.settle(&visible, l.per, |_| None);
             self.draw(&l, &visible, start)?;
-            let mut event = t.event()?;
-            if let Event::Click(x, y) = event {
-                if y == l.dock() {
-                    event = match button_at(BUTTONS, l.w, x) {
-                        Some('q') => return Ok(None),
-                        Some('?') => Event::Char('?'),
-                        Some(_) => {
-                            self.list.filtering = true;
-                            Event::Other
-                        }
-                        None => Event::Other,
-                    }
-                } else if l.preview.is_some_and(|px| x >= px) && (TOP..l.hint()).contains(&y) {
-                    event = Event::Enter
+            let event = t.event()?;
+            match self.list.route(event, &l, &visible, BUTTONS) {
+                Routed::Event(Event::Enter) => {
+                    return Ok(Some(self.names.swap_remove(self.list.cursor)));
                 }
-            }
-            match self.list.handle(event, &l, &visible) {
-                Event::Enter => return Ok(Some(self.names.swap_remove(self.list.cursor))),
-                Event::Esc => return Ok(None),
-                Event::Char('?') => {
+                Routed::Button(_) | Routed::Event(Event::Esc) => return Ok(None),
+                Routed::Event(Event::Char('?')) => {
                     let groups = [("KEYBOARD", help::LIST_KEYS), ("MOUSE", help::LIST_MOUSE)];
                     help::show(t, "Shortcuts", &groups)?
                 }
-                _ => (),
+                Routed::Event(Event::Redraw) => graphics::forget(),
+                Routed::Event(_) => (),
             }
         }
     }
@@ -167,7 +154,7 @@ impl Chooser {
             CANVAS,
             MUTED,
         );
-        button_row(&mut f, l.dock(), l.w, BUTTONS);
+        button_row(&mut f, l.dock(), l.w, BUTTONS, None);
         terminal::output(&f)
     }
 
@@ -203,9 +190,10 @@ mod tests {
     use super::*;
 
     fn bound(args: &[&str]) -> Key {
-        let mut key = Key::default();
-        key.args = args.iter().map(|&s| s.to_owned()).collect();
-        key
+        Key {
+            args: args.iter().map(|&s| s.to_owned()).collect(),
+            ..Key::default()
+        }
     }
 
     #[test]
@@ -247,6 +235,6 @@ mod tests {
         assert_eq!(text.unwrap(), "/usr/bin/shortcuts\nrun\n🎬 Movie time\n");
         let keys = keys.unwrap();
         assert_eq!(name(&keys[3].args), Some("🎬 Movie time"));
-        assert_eq!(keys[3].caption(), "Shortcut: 🎬 Movie time");
+        assert_eq!(describe::caption(&keys[3]), "Shortcut: 🎬 Movie time");
     }
 }

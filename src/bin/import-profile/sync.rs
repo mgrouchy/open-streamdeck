@@ -1,13 +1,15 @@
 use std::{
     collections::BTreeMap,
-    fmt::Write as _,
+    fmt::{self, Write as _},
     fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
 
 use open_streamdeck::{
-    layout::{KEYS, PAGE_ID, REPORT, SOURCE_ID, arguments, parent_dir, read_id, slot_file},
+    layout::{
+        Binding, KEYS, PAGE_ID, REPORT, SOURCE_ID, arguments, parent_dir, read_id, slot_file,
+    },
     report,
 };
 
@@ -46,66 +48,117 @@ fn layouts(profile: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
+// A key's settings as an import kept them in its source.json.
+#[derive(Debug, PartialEq)]
+enum Settings {
+    Absent,
+    Unreadable,
+    // Empty when the key has no settings.
+    Present(Vec<u8>),
+}
+
 // Only a key's settings identify it. The saved definition also holds the plugin's
 // version and the key's current state, which change without the user touching it.
-fn settings(file: &Path) -> Option<Vec<u8>> {
+fn settings(file: &Path) -> Settings {
     if !file.is_file() {
-        return None;
+        return Settings::Absent;
     }
-    let out = Command::new("/usr/bin/plutil")
-        .args(["-extract", "Settings", "json", "-o", "-"])
-        .arg(file)
-        .output()
-        .ok()?;
-    Some(if out.status.success() {
-        out.stdout
+    let plutil = |args: &[&str]| {
+        Command::new("/usr/bin/plutil")
+            .args(args)
+            .arg(file)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+    };
+    if let Some(out) = plutil(&["-extract", "Settings", "json", "-o", "-"]) {
+        Settings::Present(out.stdout)
+    } else if plutil(&["-convert", "json", "-o", "/dev/null"]).is_some() {
+        Settings::Present(Vec::new())
     } else {
-        Vec::new()
-    })
+        Settings::Unreadable
+    }
+}
+
+// Whether a slot's Elgato key provably has the settings it had at the last import. A slot
+// without a kept source holds no inactive key to change. `identified` says the old layout
+// records its Elgato page.
+fn same_settings(old: &Path, new: &Path, identified: bool) -> bool {
+    match settings(new) {
+        Settings::Absent => true,
+        Settings::Unreadable => false,
+        theirs => match settings(old) {
+            // Imports from before settings were kept have nothing to compare.
+            Settings::Absent => !identified,
+            Settings::Unreadable => false,
+            mine => mine == theirs,
+        },
+    }
+}
+
+type Names = BTreeMap<String, String>;
+
+enum Renamed {
+    Action(String),
+    TargetGone,
+    Invalid,
 }
 
 // A page or folder binding names a layout directory, and those names can change.
-fn renamed(action: &str, names: &BTreeMap<String, String>) -> Option<String> {
-    match arguments(action).ok()?.as_slice() {
-        [cmd, target] if matches!(cmd.as_str(), "deck:page" | "deck:folder") => {
-            Some(format!("{cmd}\n{}\n", names.get(target)?))
-        }
-        _ => Some(action.into()),
+fn renamed(action: &str, names: &Names) -> Renamed {
+    let Ok(args) = arguments(action) else {
+        return Renamed::Invalid;
+    };
+    let (cmd, target) = match Binding::parse(&args) {
+        Some(Binding::Page(target)) => ("deck:page", target),
+        Some(Binding::Folder(target)) => ("deck:folder", target),
+        _ => return Renamed::Action(action.into()),
+    };
+    match names.get(target) {
+        Some(name) => Renamed::Action(format!("{cmd}\n{name}\n")),
+        None => Renamed::TargetGone,
     }
 }
 
-// Elgato wins wherever it can express a key. A hand-made binding is carried only
-// onto a slot that is provably unchanged: the same Elgato page, and either the
-// same inactive key with the same settings or a slot Elgato leaves empty.
-fn carry(old: &Path, new: &Path, notes: &mut String) -> io::Result<()> {
-    let (was, now) = (origins(old), origins(new));
+// Old layout name -> its layout in the new import. Notes every old page that has none.
+fn match_layouts(
+    old: &Path,
+    new: &Path,
+    was: &BTreeMap<String, Rows>,
+    now: &BTreeMap<String, Rows>,
+    notes: &mut String,
+) -> io::Result<Names> {
     let fresh = layouts(new)?;
-    let mut names = BTreeMap::new();
+    let mut by_id = BTreeMap::new();
+    for name in &fresh {
+        if let Some(id) = read_id(&new.join(name), PAGE_ID) {
+            by_id.entry(id).or_insert(name);
+        }
+    }
+    let mut names = Names::new();
     let mut own = Vec::new();
     for layout in layouts(old)? {
-        let id = read_id(&old.join(&layout), PAGE_ID);
-        let target = match &id {
-            Some(id) => fresh
-                .iter()
-                .find(|name| read_id(&new.join(name), PAGE_ID).as_ref() == Some(id)),
+        let target = match read_id(&old.join(&layout), PAGE_ID) {
+            Some(id) => by_id.get(&id).copied(),
             // An import from before pages were identified: the same name counts
             // only when every key on the page is unchanged.
             None if was.contains_key(&layout) => fresh
                 .iter()
                 .find(|name| **name == layout && was.get(&layout) == now.get(&layout)),
             None => {
-                own.push(layout.clone());
-                None
+                own.push(layout);
+                continue;
             }
         };
-        if let Some(target) = target {
-            names.insert(layout, target.clone());
-        } else if id.is_some() || was.contains_key(&layout) {
-            writeln!(
+        match target {
+            Some(target) => {
+                names.insert(layout, target.clone());
+            }
+            None => writeln!(
                 notes,
                 "{layout}: this page could not be matched in Elgato; its keys are in {BACKUP}"
             )
-            .unwrap();
+            .unwrap(),
         }
     }
     // Layouts made here, not in Elgato, come along whole when their name is free.
@@ -121,66 +174,109 @@ fn carry(old: &Path, new: &Path, notes: &mut String) -> io::Result<()> {
         fs::create_dir(new.join(&layout))?;
         names.insert(layout.clone(), layout);
     }
+    Ok(names)
+}
+
+// What became of one hand-made binding.
+enum Outcome<'a> {
+    Kept { now_in: Option<&'a str> },
+    FollowsElgato,
+    TargetGone,
+    KeyChanged,
+    Invalid,
+}
+
+impl fmt::Display for Outcome<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Kept { now_in: None } => write!(f, "kept your binding"),
+            Self::Kept {
+                now_in: Some(target),
+            } => write!(f, "kept your binding (now in {target})"),
+            Self::FollowsElgato => {
+                write!(f, "now follows Elgato; your version is in {BACKUP}")
+            }
+            Self::TargetGone => write!(
+                f,
+                "its target page is gone, so your binding was not kept; it is in {BACKUP}"
+            ),
+            Self::KeyChanged => write!(
+                f,
+                "the Elgato key changed, so your binding was not kept; it is in {BACKUP}"
+            ),
+            Self::Invalid => write!(
+                f,
+                "your binding is not a valid action, so it was not kept; it is in {BACKUP}"
+            ),
+        }
+    }
+}
+
+// Carries slot n's binding from `from` to `to` when the slot is provably unchanged.
+// None when there is no hand-made binding to report.
+fn carry_slot<'a>(
+    from: &Path,
+    to: &Path,
+    n: usize,
+    names: &Names,
+    now_in: Option<&'a str>,
+    unchanged: impl FnOnce() -> bool,
+) -> io::Result<Option<Outcome<'a>>> {
+    let Ok(mine) = fs::read_to_string(slot_file(from, n, "action")) else {
+        return Ok(None);
+    };
+    let action = renamed(&mine, names);
+    if let Ok(theirs) = fs::read_to_string(slot_file(to, n, "action")) {
+        let same = theirs == mine || matches!(&action, Renamed::Action(a) if *a == theirs);
+        return Ok((!same).then_some(Outcome::FollowsElgato));
+    }
+    if !unchanged() {
+        return Ok(Some(Outcome::KeyChanged));
+    }
+    Ok(Some(match action {
+        Renamed::Action(action) => {
+            fs::write(slot_file(to, n, "action"), action)?;
+            if slot_file(from, n, "jpg").is_file() {
+                fs::copy(slot_file(from, n, "jpg"), slot_file(to, n, "jpg"))?;
+            }
+            Outcome::Kept { now_in }
+        }
+        Renamed::TargetGone => Outcome::TargetGone,
+        Renamed::Invalid => Outcome::Invalid,
+    }))
+}
+
+// Elgato wins wherever it can express a key. A hand-made binding is carried only
+// onto a slot that is provably unchanged: the same Elgato page, and either the
+// same inactive key with the same settings or a slot Elgato leaves empty.
+fn carry(old: &Path, new: &Path, notes: &mut String) -> io::Result<()> {
+    let (was, now) = (origins(old), origins(new));
+    let names = match_layouts(old, new, &was, &now, notes)?;
+    let empty = Rows::new();
     for (layout, target) in &names {
         let (from, to) = (old.join(layout), new.join(target));
-        let empty = Rows::new();
+        let identified = read_id(&from, PAGE_ID).is_some();
         let (before, after) = (
             was.get(layout).unwrap_or(&empty),
             now.get(target).unwrap_or(&empty),
         );
+        let now_in = (layout != target).then_some(target.as_str());
         for n in 1..=KEYS {
-            let slot = format!("{n:02}");
-            let file = |dir: &Path, part: &str| slot_file(dir, n, part);
-            let Ok(mine) = fs::read_to_string(file(&from, "action")) else {
-                continue;
-            };
-            let label = if layout == "." {
-                slot.clone()
-            } else {
-                format!("{layout}/{slot}")
-            };
-            if let Ok(theirs) = fs::read_to_string(file(&to, "action")) {
-                if theirs != mine && renamed(&mine, &names).as_ref() != Some(&theirs) {
-                    writeln!(
-                        notes,
-                        "{label}: now follows Elgato; your version is in {BACKUP}"
+            let unchanged = || {
+                before.get(&n) == after.get(&n)
+                    && same_settings(
+                        &slot_file(&from, n, "source.json"),
+                        &slot_file(&to, n, "source.json"),
+                        identified,
                     )
-                    .unwrap();
-                }
+            };
+            let Some(outcome) = carry_slot(&from, &to, n, &names, now_in, unchanged)? else {
                 continue;
-            }
-            let same = before.get(&n) == after.get(&n)
-                && match settings(&file(&to, "source.json")) {
-                    None => true,
-                    // Imports from before settings were kept have nothing to compare.
-                    theirs => match settings(&file(&from, "source.json")) {
-                        None => read_id(&from, PAGE_ID).is_none(),
-                        mine => mine == theirs,
-                    },
-                };
-            match renamed(&mine, &names).filter(|_| same) {
-                Some(action) => {
-                    fs::write(file(&to, "action"), action)?;
-                    if file(&from, "jpg").is_file() {
-                        fs::copy(file(&from, "jpg"), file(&to, "jpg"))?;
-                    }
-                    let place = if layout == target {
-                        String::new()
-                    } else {
-                        format!(" (now in {target})")
-                    };
-                    writeln!(notes, "{label}: kept your binding{place}").unwrap();
-                }
-                None if same => writeln!(
-                    notes,
-                    "{label}: its target page is gone, so your binding was not kept; it is in {BACKUP}"
-                )
-                .unwrap(),
-                None => writeln!(
-                    notes,
-                    "{label}: the Elgato key changed, so your binding was not kept; it is in {BACKUP}"
-                )
-                .unwrap(),
+            };
+            if layout == "." {
+                writeln!(notes, "{n:02}: {outcome}").unwrap();
+            } else {
+                writeln!(notes, "{layout}/{n:02}: {outcome}").unwrap();
             }
         }
     }
@@ -210,77 +306,109 @@ fn installed(profile: &Path) -> io::Result<PathBuf> {
     )))
 }
 
-pub fn sync(profile: &Path, source: Option<&Path>) -> io::Result<String> {
-    let name = profile
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::other("profile needs a plain name"))?;
-    let library = parent_dir(profile).canonicalize()?;
-    let profile = library.join(name);
-    let fresh = library.join(format!(".{name}.sync"));
+// A sync imports into `fresh` beside the profile, then swaps the two. The profile
+// as it was before is kept inside the new one at BACKUP.
+struct Work {
+    profile: PathBuf,
+    fresh: PathBuf,
+    // The profile while it sits in the work directory between the two renames.
+    backup: PathBuf,
+}
+
+impl Work {
+    fn new(profile: &Path) -> io::Result<Self> {
+        let name = profile
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::other("profile needs a plain name"))?;
+        let library = parent_dir(profile).canonicalize()?;
+        let fresh = library.join(format!(".{name}.sync"));
+        Ok(Self {
+            profile: library.join(name),
+            backup: fresh.join(BACKUP),
+            fresh,
+        })
+    }
+
     // A sync stopped between its two renames left the profile inside its work directory.
-    if !profile.exists() && fresh.join(BACKUP).is_dir() {
-        fs::rename(fresh.join(BACKUP), &profile)?;
-    }
-    if !fs::symlink_metadata(&profile)?.is_dir() || !profile.join(REPORT).is_file() {
-        return Err(io::Error::other("not an imported profile"));
-    }
-    if fresh.join(BACKUP).exists() {
-        return Err(io::Error::other(format!(
-            "{} holds an earlier copy of this profile; move it away first",
-            fresh.join(BACKUP).display()
-        )));
-    }
-    match fs::remove_dir_all(&fresh) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let source = match source {
-        Some(path) => path.to_path_buf(),
-        None => installed(&profile)?,
-    };
-    let mut text = super::import(&source, &fresh)?;
-    let prepare = || {
-        let (mine, theirs) = (read_id(&profile, SOURCE_ID), read_id(&fresh, SOURCE_ID));
-        if mine.is_some() && mine != theirs {
-            return Err(io::Error::other(
-                "the source is not the Elgato profile this one was imported from",
-            ));
+    fn recover(&self) -> io::Result<()> {
+        if !self.profile.exists() && self.backup.is_dir() {
+            fs::rename(&self.backup, &self.profile)?;
         }
+        Ok(())
+    }
+
+    fn swap(&self) -> io::Result<()> {
+        fs::rename(&self.profile, &self.backup)?;
+        if let Err(e) = fs::rename(&self.fresh, &self.profile) {
+            // Put the profile back. If that fails too it stays where it is, untouched,
+            // and the next sync moves it back.
+            return Err(match fs::rename(&self.backup, &self.profile) {
+                Ok(()) => e,
+                Err(_) => io::Error::new(
+                    e.kind(),
+                    format!("{e}; your profile is at {}", self.backup.display()),
+                ),
+            });
+        }
+        // Only now is the backup from the sync before this one no longer needed.
+        let _ = fs::remove_dir_all(self.profile.join(BACKUP).join(BACKUP));
+        Ok(())
+    }
+
+    // Carries the hand-made bindings into the fresh import and appends the notes to its report.
+    fn prepare(&self) -> io::Result<String> {
         let mut notes = String::new();
-        carry(&profile, &fresh, &mut notes)?;
+        carry(&self.profile, &self.fresh, &mut notes)?;
         if notes.is_empty() {
             notes.push_str("No hand-made bindings to carry over.\n");
         }
         let notes = format!("\nSync:\n{notes}");
         fs::OpenOptions::new()
             .append(true)
-            .open(fresh.join(REPORT))
+            .open(self.fresh.join(REPORT))
             .and_then(|mut report| io::Write::write_all(&mut report, notes.as_bytes()))?;
         Ok(notes)
-    };
-    let notes = match prepare() {
+    }
+}
+
+pub fn sync(profile: &Path, source: Option<&Path>) -> io::Result<String> {
+    let work = Work::new(profile)?;
+    work.recover()?;
+    if !fs::symlink_metadata(&work.profile)?.is_dir() || !work.profile.join(REPORT).is_file() {
+        return Err(io::Error::other("not an imported profile"));
+    }
+    if work.backup.exists() {
+        return Err(io::Error::other(format!(
+            "{} holds an earlier copy of this profile; move it away first",
+            work.backup.display()
+        )));
+    }
+    match fs::remove_dir_all(&work.fresh) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let source = match source {
+        Some(path) => path.to_path_buf(),
+        None => installed(&work.profile)?,
+    }
+    .canonicalize()?;
+    let mine = read_id(&work.profile, SOURCE_ID);
+    if mine.is_some() && mine != super::source_id(&source) {
+        return Err(io::Error::other(
+            "the source is not the Elgato profile this one was imported from",
+        ));
+    }
+    let mut text = super::import(&source, &work.fresh)?;
+    let notes = match work.prepare() {
         Ok(notes) => notes,
         Err(e) => {
             // Nothing of the user's is in the work directory yet.
-            let _ = fs::remove_dir_all(&fresh);
+            let _ = fs::remove_dir_all(&work.fresh);
             return Err(e);
         }
     };
-    fs::rename(&profile, fresh.join(BACKUP))?;
-    if let Err(e) = fs::rename(&fresh, &profile) {
-        // Put the profile back. If that fails too it stays where it is, untouched,
-        // and the next sync moves it back.
-        return Err(match fs::rename(fresh.join(BACKUP), &profile) {
-            Ok(()) => e,
-            Err(_) => io::Error::new(
-                e.kind(),
-                format!("{e}; your profile is at {}", fresh.join(BACKUP).display()),
-            ),
-        });
-    }
-    // Only now is the backup from the sync before this one no longer needed.
-    let _ = fs::remove_dir_all(profile.join(BACKUP).join(BACKUP));
+    work.swap()?;
     text.push_str(&notes);
     Ok(text)
 }
@@ -474,6 +602,11 @@ mod tests {
             fs::copy(f.source.join(file), other.join(file)).unwrap();
         }
         assert!(sync(&f.dest, Some(&other)).is_err());
+        // The source is checked before any import work: this one could not even be imported.
+        let empty = f.root.join("Empty.sdProfile");
+        fs::create_dir(&empty).unwrap();
+        let err = sync(&f.dest, Some(&empty)).unwrap_err().to_string();
+        assert!(err.contains("not the Elgato profile"), "{err}");
         assert_eq!(f.read("01.action").as_deref(), Some("/bin/a\n"));
         assert!(f.read(SOURCE_ID).is_some());
         assert!(!f.root.join(".deck.sync").exists());
@@ -490,5 +623,67 @@ mod tests {
         sync(&f.dest, Some(&f.source)).unwrap();
         assert_eq!(f.read("01.action").as_deref(), Some("/bin/a\n"));
         assert!(!work.exists());
+    }
+
+    #[test]
+    fn an_invalid_binding_is_not_carried_or_blamed_on_a_missing_page() {
+        let f = Fixture::new("invalid");
+        f.pages("abc", &["abc"]);
+        f.page("abc", MUSIC);
+        super::super::import(&f.source, &f.dest).unwrap();
+        f.bind("02.action", "deck:page\npage-07\n");
+        f.bind("03.action", "not an action\n");
+        let text = sync(&f.dest, Some(&f.source)).unwrap();
+        assert_eq!(f.read("02.action"), None);
+        assert_eq!(f.read("03.action"), None);
+        assert_eq!(
+            f.read(".before-sync/03.action").as_deref(),
+            Some("not an action\n")
+        );
+        assert!(text.contains("02: its target page is gone"), "{text}");
+        assert!(
+            text.contains("03: your binding is not a valid action, so it was not kept"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn unreadable_settings_never_count_as_unchanged() {
+        let f = Fixture::new("unreadable");
+        f.pages("abc", &["abc"]);
+        f.page("abc", &format!(r#""0,0":{{"UUID":"plugin.bare"}},{MUSIC}"#));
+        super::super::import(&f.source, &f.dest).unwrap();
+        // A key without settings still matches itself.
+        f.bind("01.action", "/bin/a\n");
+        let text = sync(&f.dest, Some(&f.source)).unwrap();
+        assert!(text.contains("01: kept your binding"), "{text}");
+        f.bind("01.source.json", "{");
+        let text = sync(&f.dest, Some(&f.source)).unwrap();
+        assert!(text.contains("01: the Elgato key changed"), "{text}");
+        assert_eq!(f.read("01.action"), None);
+
+        let dir = TempDir::new("sync-settings");
+        let file = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let (bad, worse) = (file("bad.json", "{"), file("worse.json", ""));
+        let bare = file("bare.json", r#"{"UUID":"x"}"#);
+        let one = file("one.json", r#"{"UUID":"x","Settings":{"n":1}}"#);
+        let two = file("two.json", r#"{"UUID":"x","Settings":{"n":2}}"#);
+        let missing = dir.join("missing.json");
+        assert_eq!(settings(&missing), Settings::Absent);
+        assert_eq!(settings(&bad), Settings::Unreadable);
+        assert_eq!(settings(&bare), Settings::Present(Vec::new()));
+        assert!(!same_settings(&bad, &worse, true));
+        assert!(!same_settings(&bad, &one, false));
+        assert!(!same_settings(&one, &bad, false));
+        assert!(!same_settings(&one, &two, true));
+        assert!(same_settings(&one, &one, true));
+        assert!(same_settings(&bare, &bare, true));
+        assert!(same_settings(&bad, &missing, true));
+        assert!(same_settings(&missing, &one, false));
+        assert!(!same_settings(&missing, &one, true));
     }
 }

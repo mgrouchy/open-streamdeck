@@ -6,7 +6,7 @@ mod sync;
 use std::{
     collections::BTreeMap,
     env,
-    fmt::Write as _,
+    fmt::{self, Write as _},
     fs,
     io::{self, Write as _},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -15,8 +15,10 @@ use std::{
 };
 
 use open_streamdeck::{
+    audio::Operation,
     layout::{
-        COLS, KEYS, MAPPED, REPORT, ROWS, UNSUPPORTED, in_elgato_profile, parent_dir, slot_file,
+        Binding, COLS, KEYS, MAPPED, PAGE_ID, REPORT, ROWS, SOURCE_ID, UNSUPPORTED, arguments,
+        in_elgato_profile, parent_dir, slot_file, uuid,
     },
     report::{self, Row},
 };
@@ -50,6 +52,11 @@ impl Manifest {
         // plutil terminates every raw value with exactly one newline; keep any of the value's own.
         let text = String::from_utf8(out.stdout).ok()?;
         text.strip_suffix('\n').map(str::to_owned)
+    }
+
+    // One of the key's own settings, such as "path".
+    fn setting(&self, key: &str, name: &str, kind: &str) -> Option<String> {
+        self.field(&format!("{key}.Settings.{name}"), kind)
     }
 
     // Keep an unmapped key's saved definition as data for a later mapping. It may hold
@@ -102,10 +109,27 @@ fn slot(position: &str) -> Option<usize> {
 struct Mapping {
     definition: String,
     music_icon: Option<&'static str>,
+    // The literal path or URL an Open, Website or Soundboard key launches.
     launches: Option<String>,
 }
 
-#[derive(Default)]
+impl Mapping {
+    fn plain(definition: String) -> Self {
+        Self {
+            definition,
+            music_icon: None,
+            launches: None,
+        }
+    }
+
+    fn launching(definition: String, target: &str) -> Self {
+        Self {
+            launches: Some(target.to_owned()),
+            ..Self::plain(definition)
+        }
+    }
+}
+
 struct Report {
     text: String,
     mapped: usize,
@@ -117,18 +141,24 @@ struct Page {
     manifest: Option<Manifest>,
 }
 
-// Read-only inputs outside the profile, and private scratch space inside dest.
-struct Paths {
-    plugins: PathBuf,
-    scratch: PathBuf,
+type Pages = BTreeMap<String, Page>;
+
+// One key on a source page; `key` is its path in the page manifest.
+struct Action<'a> {
+    dir: &'a Path,
+    manifest: &'a Manifest,
+    key: String,
 }
 
 struct Navigation {
     device: Option<String>,
-    pages: Vec<String>,                // output names in manifest order
+    // Listed pages come first in the queue, in manifest order; folders follow as found.
+    listed: usize,
     folders: BTreeMap<String, String>, // source IDs to safe, stable child names
     queue: Vec<(String, String)>,
     index: usize,
+    // The Default page, whose keys fill empty slots on every listed page.
+    pins: Option<String>,
 }
 
 impl Navigation {
@@ -140,10 +170,19 @@ impl Navigation {
         }
         Some(name)
     }
+
+    fn in_folder(&self) -> bool {
+        self.index >= self.listed
+    }
+
+    fn page(&self, i: usize) -> Option<Mapping> {
+        let (_, name) = self.queue[..self.listed].get(i)?;
+        Some(Mapping::plain(format!("deck:page\n{name}\n")))
+    }
 }
 
 fn audio(page: &Manifest, key: &str, scope: &str) -> Option<String> {
-    let setting = |name: &str| page.field(&format!("{key}.Settings.{name}"), "string");
+    let setting = |name| page.setting(key, name, "string");
     let device = setting("deviceId")?;
     let uid = device.strip_suffix(&format!("_{scope}"))?;
     let name = setting("friendlyName")?;
@@ -158,25 +197,18 @@ fn audio(page: &Manifest, key: &str, scope: &str) -> Option<String> {
         "adjust" => format!(
             "adjust\n{}",
             setting("volumeStep")
-                .or_else(|| page.field(&format!("{key}.Settings.volumeStep"), "integer"))?
+                .or_else(|| page.setting(key, "volumeStep", "integer"))?
                 .parse::<i8>()
                 .ok()?
         ),
         _ => return None,
     };
     let text = format!("deck:audio\n{scope}\n{uid}\n{name}\n{action}\n");
-    open_streamdeck::layout::arguments(&text).ok()?;
+    arguments(&text).ok()?;
     Some(text)
 }
 
-fn mapping(page: &Manifest, key: &str, id: &str, nav: &mut Navigation) -> Option<Mapping> {
-    let binding = |definition| {
-        Some(Mapping {
-            definition,
-            music_icon: None,
-            launches: None,
-        })
-    };
+fn music(id: &str) -> Option<Mapping> {
     let (command, icon) = match id {
         "com.elgato.applemusic.play" => ("playpause", "btn_music_play"),
         "com.elgato.applemusic.previous" => ("previous track", "btn_music_prev"),
@@ -185,82 +217,63 @@ fn mapping(page: &Manifest, key: &str, id: &str, nav: &mut Navigation) -> Option
             "set shuffle enabled to not (shuffle enabled)",
             "btn_music_shuffle",
         ),
-        "com.elgato.streamdeck.system.hotkey" => {
-            return binding(hotkey(page, key)?);
-        }
-        "com.elgato.streamdeck.page.next"
-        | "com.elgato.streamdeck.page.previous"
-        | "com.elgato.streamdeck.page.goto" => {
-            let i = match id {
-                "com.elgato.streamdeck.page.next" => nav.index + 1,
-                "com.elgato.streamdeck.page.previous" if nav.index < nav.pages.len() => {
-                    nav.index.checked_sub(1)?
-                }
-                "com.elgato.streamdeck.page.goto" => page
-                    .field(&format!("{key}.Settings.PageIndex"), "integer")?
-                    .parse::<usize>()
-                    .ok()?
-                    .checked_sub(1)?,
-                _ => return None,
-            };
-            return binding(format!("deck:page\n{}\n", nav.pages.get(i)?));
-        }
-        "com.elgato.streamdeck.profile.rotate" => {
-            let target = page.field(&format!("{key}.Settings.ProfileUUID"), "string")?;
-            let device = page
-                .field(&format!("{key}.Settings.DeviceUUID"), "string")
-                .unwrap_or_default();
-            if (!device.is_empty()
-                && !nav
-                    .device
-                    .as_ref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&device)))
-                || !open_streamdeck::layout::uuid(&target)
-            {
-                return None;
-            }
-            return binding(format!("deck:profile\n{}\n", target.to_ascii_lowercase()));
-        }
-        "com.elgato.streamdeck.profile.openchild" => {
-            let folder =
-                nav.child(page.field(&format!("{key}.Settings.ProfileUUID"), "string")?)?;
-            return binding(format!("deck:folder\n{folder}\n"));
-        }
-        "com.elgato.streamdeck.profile.backtoparent" if nav.index >= nav.pages.len() => {
-            return binding("deck:back\n".into());
-        }
-        "com.elgato.streamdeck.system.sleep"
-            if page
-                .field(&format!("{key}.Settings.DeviceUUID"), "string")
-                .is_none_or(|s| s.is_empty()) =>
-        {
-            return binding("deck:blank\n".into());
-        }
-        "com.elgato.volume-controller.output-device-control" => {
-            return binding(audio(page, key, "output")?);
-        }
-        "com.elgato.volume-controller.input-device-control" => {
-            return binding(audio(page, key, "input")?);
-        }
-        _ => {
-            let definition = builtins::definition(page, key, id)?;
-            // Open and Website bindings end with the literal path or URL they launch.
-            let launches = builtins::LAUNCHERS
-                .contains(&id)
-                .then(|| definition.lines().last().map(str::to_owned))
-                .flatten();
-            return Some(Mapping {
-                definition,
-                music_icon: None,
-                launches,
-            });
-        }
+        _ => return None,
     };
     Some(Mapping {
         definition: format!("/usr/bin/osascript\n-e\ntell application \"Music\" to {command}\n"),
         music_icon: Some(icon),
         launches: None,
     })
+}
+
+fn mapping(page: &Manifest, key: &str, id: &str, nav: &mut Navigation) -> Option<Mapping> {
+    match id {
+        "com.elgato.streamdeck.system.hotkey" => hotkey(page, key).map(Mapping::plain),
+        "com.elgato.streamdeck.page.next" => nav.page(nav.index + 1),
+        "com.elgato.streamdeck.page.previous" if !nav.in_folder() => {
+            nav.page(nav.index.checked_sub(1)?)
+        }
+        "com.elgato.streamdeck.page.goto" => nav.page(
+            page.setting(key, "PageIndex", "integer")?
+                .parse::<usize>()
+                .ok()?
+                .checked_sub(1)?,
+        ),
+        "com.elgato.streamdeck.profile.rotate" => {
+            let target = page.setting(key, "ProfileUUID", "string")?;
+            let device = page
+                .setting(key, "DeviceUUID", "string")
+                .unwrap_or_default();
+            let here = device.is_empty()
+                || nav
+                    .device
+                    .as_ref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&device));
+            (here && uuid(&target))
+                .then(|| Mapping::plain(format!("deck:profile\n{}\n", target.to_ascii_lowercase())))
+        }
+        "com.elgato.streamdeck.profile.openchild" => {
+            let folder = nav.child(page.setting(key, "ProfileUUID", "string")?)?;
+            Some(Mapping::plain(format!("deck:folder\n{folder}\n")))
+        }
+        "com.elgato.streamdeck.profile.backtoparent" if nav.in_folder() => {
+            Some(Mapping::plain("deck:back\n".into()))
+        }
+        "com.elgato.streamdeck.system.sleep"
+            if page
+                .setting(key, "DeviceUUID", "string")
+                .is_none_or(|s| s.is_empty()) =>
+        {
+            Some(Mapping::plain("deck:blank\n".into()))
+        }
+        "com.elgato.volume-controller.output-device-control" => {
+            audio(page, key, "output").map(Mapping::plain)
+        }
+        "com.elgato.volume-controller.input-device-control" => {
+            audio(page, key, "input").map(Mapping::plain)
+        }
+        _ => music(id).or_else(|| builtins::mapping(page, key, id)),
+    }
 }
 
 fn hotkey(page: &Manifest, key: &str) -> Option<String> {
@@ -292,6 +305,66 @@ fn hotkey(page: &Manifest, key: &str) -> Option<String> {
     chord
 }
 
+// What the importer knows about an Elgato action id beyond its mapping.
+struct Known {
+    // A fixed glyph for a mapped key without art. Never embed manifest text or
+    // source paths into SVG markup.
+    glyph: Option<&'static str>,
+    // Why a key with this id stayed unmapped.
+    unmapped: &'static str,
+}
+
+fn known(id: &str) -> Known {
+    const NO_DESTINATION: &str = "no matching listed destination";
+    const UNVERIFIED: &str = "no verified native mapping for these settings";
+    let (glyph, unmapped) = match id {
+        "com.elgato.streamdeck.page.next" => (Some("M19 36h34m-14-14 14 14-14 14"), NO_DESTINATION),
+        "com.elgato.streamdeck.page.previous" => {
+            (Some("M53 36H19m14-14L19 36l14 14"), NO_DESTINATION)
+        }
+        "com.elgato.streamdeck.page.goto" => (
+            Some("M18 24h28v25H18z M33 35h23m-6-6 6 6-6 6"),
+            NO_DESTINATION,
+        ),
+        "com.elgato.streamdeck.profile.rotate" => (
+            Some("M17 22h30v22H17z M25 50h30V29"),
+            "requires an explicit profile UUID on the same device",
+        ),
+        "com.elgato.streamdeck.profile.openchild" => (
+            Some("M12 24h19l5 6h23v23H12z"),
+            "child folder not found in bundle",
+        ),
+        "com.elgato.streamdeck.profile.backtoparent" => {
+            (Some("M54 49V34H18m11-11L18 34l11 11"), UNVERIFIED)
+        }
+        "com.elgato.streamdeck.system.sleep" => (
+            Some("M47 48a19 19 0 0 1-17-29 20 20 0 1 0 17 29z"),
+            UNVERIFIED,
+        ),
+        "com.nuagic.myip.action" => (None, "requires live IP plugin"),
+        "com.elgato.streamdeck.system.text" => {
+            (None, "clipboard and text-mode semantics not implemented")
+        }
+        _ => (None, UNVERIFIED),
+    };
+    Known { glyph, unmapped }
+}
+
+fn glyph(id: &str, definition: &str) -> Option<&'static str> {
+    if let Some(glyph) = known(id).glyph {
+        return Some(glyph);
+    }
+    let args = arguments(definition).ok()?;
+    let Binding::Audio(control) = Binding::parse(&args)? else {
+        return None;
+    };
+    Some(match control.operation {
+        Operation::ToggleMute => "M23 28h7l8-8v32l-8-8h-7z M44 30l12 12m0-12L44 42",
+        Operation::Adjust(step) if step < 0 => "M19 36h34",
+        Operation::Adjust(_) => "M19 36h34M36 19v34",
+    })
+}
+
 // Never follow a manifest's image path outside its page (including symlinks).
 fn asset(root: &Path, relative: &Path) -> Option<PathBuf> {
     if !relative
@@ -304,151 +377,26 @@ fn asset(root: &Path, relative: &Path) -> Option<PathBuf> {
     (file.starts_with(root) && file.is_file()).then_some(file)
 }
 
-fn import_page(
-    source: &Page,
-    dest: &Path,
-    paths: &Paths,
-    nav: &mut Navigation,
-    report: &mut Report,
-    occupied: &mut [bool; KEYS],
-    pinned: bool,
-) -> io::Result<()> {
-    let directory = &source.dir;
-    let page = source
-        .manifest
-        .as_ref()
-        .ok_or_else(|| io::Error::other("missing page manifest"))?;
-    let mut seen = [false; KEYS];
-    for c in 0..page.count("Controllers")? {
-        if page.required(&format!("Controllers.{c}.Type"), "string")? != "Keypad" {
-            writeln!(report.text, "Skipped non-keypad controller {c}").unwrap();
-            continue;
-        }
-        let actions = format!("Controllers.{c}.Actions");
-        let Some(positions) = page.field(&actions, "dictionary") else {
-            writeln!(report.text, "Controller {c}: no action dictionary").unwrap();
-            continue;
-        };
-        for pos in positions.lines() {
-            let Some(n) = slot(pos) else {
-                writeln!(report.text, "Skipped invalid position {:?}", pos).unwrap();
-                continue;
-            };
-            if pinned && occupied[n - 1] {
-                continue;
-            }
-            if seen[n - 1] {
-                return Err(io::Error::other(format!("duplicate slot {n}")));
-            }
-            seen[n - 1] = true;
-            occupied[n - 1] = true;
-            let key = format!("{actions}.{pos}");
-            let id = page.required(&format!("{key}.UUID"), "string")?;
-            let mapped = mapping(page, &key, &id, nav);
-            if let Some(m) = &mapped {
-                fs::write(slot_file(dest, n, "action"), &m.definition)?;
-            }
-            let state = page
-                .field(&format!("{key}.State"), "integer")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let custom = page
-                .field(&format!("{key}.States.{state}.Image"), "string")
-                .filter(|s| !s.is_empty());
-            let image = if let Some(path) = &custom {
-                asset(directory, Path::new(path))
-            } else {
-                mapped.as_ref().and_then(|m| m.music_icon).and_then(|name| {
-                    asset(
-                        &paths.plugins,
-                        Path::new(&format!("com.elgato.applemusic.sdPlugin/Images/{name}.png")),
-                    )
-                })
-            };
-            let art = if image.is_some_and(|p| {
-                open_streamdeck::artwork::panel_jpeg(&p, &slot_file(dest, n, "jpg")).is_ok()
-            }) {
-                "static icon"
-            } else if custom.is_some() {
-                "custom icon not converted"
-            } else {
-                "blank icon"
-            };
-            let art = if art == "blank icon"
-                && let Some(m) = &mapped
-                && let Some(glyph) = glyph(&id, &m.definition)
-            {
-                generated(&paths.scratch, &slot_file(dest, n, "jpg"), glyph)
-            } else {
-                art
-            };
-            let status = if mapped.is_some() {
-                report.mapped += 1;
-                MAPPED
-            } else {
-                report.inactive += 1;
-                page.keep_source(&key, &slot_file(dest, n, "source.json"));
-                UNSUPPORTED
-            };
-            let note = if mapped.is_some() {
-                ""
-            } else {
-                match id.as_str() {
-                    "com.nuagic.myip.action" => " (requires live IP plugin)",
-                    "com.elgato.streamdeck.profile.rotate" => {
-                        " (requires an explicit profile UUID on the same device)"
-                    }
-                    "com.elgato.streamdeck.profile.openchild" => {
-                        " (child folder not found in bundle)"
-                    }
-                    "com.elgato.streamdeck.page.goto"
-                    | "com.elgato.streamdeck.page.next"
-                    | "com.elgato.streamdeck.page.previous" => " (no matching listed destination)",
-                    "com.elgato.streamdeck.system.text" => {
-                        " (clipboard and text-mode semantics not implemented)"
-                    }
-                    _ => " (no verified native mapping for these settings)",
-                }
-            };
-            let row = Row {
-                slot: n,
-                position: pos,
-                status,
-                id: &id,
-            };
-            let launches = mapped.as_ref().and_then(|m| m.launches.as_deref());
-            report::write_row(
-                &mut report.text,
-                &row,
-                launches,
-                format_args!("{art}{note}"),
-            );
-        }
-    }
-    Ok(())
+// How a key's icon was made.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Art {
+    Static,
+    CustomFailed,
+    Blank,
+    Generated,
+    GeneratedFailed,
 }
 
-// Fixed glyphs only; never embed manifest text or source paths into SVG markup.
-fn glyph(id: &str, definition: &str) -> Option<&'static str> {
-    Some(match id {
-        "com.elgato.streamdeck.page.next" => "M19 36h34m-14-14 14 14-14 14",
-        "com.elgato.streamdeck.page.previous" => "M53 36H19m14-14L19 36l14 14",
-        "com.elgato.streamdeck.profile.rotate" => "M17 22h30v22H17z M25 50h30V29",
-        "com.elgato.streamdeck.page.goto" => "M18 24h28v25H18z M33 35h23m-6-6 6 6-6 6",
-        "com.elgato.streamdeck.profile.openchild" => "M12 24h19l5 6h23v23H12z",
-        "com.elgato.streamdeck.profile.backtoparent" => "M54 49V34H18m11-11L18 34l11 11",
-        "com.elgato.streamdeck.system.sleep" => "M47 48a19 19 0 0 1-17-29 20 20 0 1 0 17 29z",
-        _ if definition.starts_with("deck:audio\n") && definition.ends_with("\nmute\n") => {
-            "M23 28h7l8-8v32l-8-8h-7z M44 30l12 12m0-12L44 42"
-        }
-        _ if definition.starts_with("deck:audio\n")
-            && definition.lines().last()?.starts_with('-') =>
-        {
-            "M19 36h34"
-        }
-        _ if definition.starts_with("deck:audio\n") => "M19 36h34M36 19v34",
-        _ => return None,
-    })
+impl fmt::Display for Art {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Static => "static icon",
+            Self::CustomFailed => "custom icon not converted",
+            Self::Blank => "blank icon",
+            Self::Generated => "generated icon",
+            Self::GeneratedFailed => "generated icon not converted",
+        })
+    }
 }
 
 fn draw_glyph(scratch: &Path, jpg: &Path, d: &str) -> io::Result<()> {
@@ -463,10 +411,161 @@ fn draw_glyph(scratch: &Path, jpg: &Path, d: &str) -> io::Result<()> {
 }
 
 // A failed symbol leaves the key blank, like any other art that cannot be converted.
-fn generated(scratch: &Path, jpg: &Path, d: &str) -> &'static str {
+fn generated(scratch: &Path, jpg: &Path, d: &str) -> Art {
     match draw_glyph(scratch, jpg, d) {
-        Ok(()) => "generated icon",
-        Err(_) => "generated icon not converted",
+        Ok(()) => Art::Generated,
+        Err(_) => Art::GeneratedFailed,
+    }
+}
+
+struct Importer {
+    // Elgato's installed plugins, read only for Music icons.
+    plugins: PathBuf,
+    // Private scratch space inside the destination.
+    scratch: PathBuf,
+    nav: Navigation,
+    report: Report,
+}
+
+impl Importer {
+    // Every queued page, and folders as their keys reach them. Returns the report.
+    fn run(mut self, pages: &Pages, dest: &Path) -> io::Result<String> {
+        while let Some((id, layout)) = self.nav.queue.get(self.nav.index).cloned() {
+            let page = pages
+                .get(&id)
+                .ok_or_else(|| io::Error::other(format!("missing page {id:?}")))?;
+            let output = dest.join(&layout);
+            if layout != "." {
+                fs::create_dir(&output)?;
+            }
+            fs::write(output.join(PAGE_ID), format!("{id}\n"))?;
+            writeln!(
+                self.report.text,
+                "\nPage {} -> {layout}",
+                self.nav.index + 1
+            )
+            .unwrap();
+            let taken = self.page(page, &output, [false; KEYS])?;
+            if !self.nav.in_folder()
+                && let Some(pins) = self.nav.pins.as_ref().and_then(|id| pages.get(id))
+            {
+                self.page(pins, &output, taken)?;
+            }
+            self.nav.index += 1;
+        }
+        let Report {
+            mut text,
+            mapped,
+            inactive,
+        } = self.report;
+        let layouts = self.nav.queue.len();
+        writeln!(
+            text,
+            "\nSummary: {mapped} mapped, {inactive} inactive across {layouts} layouts."
+        )
+        .unwrap();
+        Ok(text)
+    }
+
+    // Imports every key on a free slot and returns the slots it filled.
+    fn page(&mut self, page: &Page, dest: &Path, taken: [bool; KEYS]) -> io::Result<[bool; KEYS]> {
+        let manifest = page
+            .manifest
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing page manifest"))?;
+        let mut filled = [false; KEYS];
+        for c in 0..manifest.count("Controllers")? {
+            if manifest.required(&format!("Controllers.{c}.Type"), "string")? != "Keypad" {
+                writeln!(self.report.text, "Skipped non-keypad controller {c}").unwrap();
+                continue;
+            }
+            let actions = format!("Controllers.{c}.Actions");
+            let Some(positions) = manifest.field(&actions, "dictionary") else {
+                writeln!(self.report.text, "Controller {c}: no action dictionary").unwrap();
+                continue;
+            };
+            for pos in positions.lines() {
+                let Some(n) = slot(pos) else {
+                    writeln!(self.report.text, "Skipped invalid position {:?}", pos).unwrap();
+                    continue;
+                };
+                if taken[n - 1] {
+                    continue;
+                }
+                if filled[n - 1] {
+                    return Err(io::Error::other(format!("duplicate slot {n}")));
+                }
+                filled[n - 1] = true;
+                let action = Action {
+                    dir: &page.dir,
+                    manifest,
+                    key: format!("{actions}.{pos}"),
+                };
+                self.key(&action, dest, n, pos)?;
+            }
+        }
+        Ok(filled)
+    }
+
+    fn key(&mut self, action: &Action, dest: &Path, n: usize, position: &str) -> io::Result<()> {
+        let Action { manifest, key, .. } = action;
+        let id = manifest.required(&format!("{key}.UUID"), "string")?;
+        let mapped = mapping(manifest, key, &id, &mut self.nav);
+        if let Some(m) = &mapped {
+            fs::write(slot_file(dest, n, "action"), &m.definition)?;
+        }
+        let art = self.art(action, &id, mapped.as_ref(), &slot_file(dest, n, "jpg"));
+        let mut row = Row {
+            slot: n,
+            position,
+            status: MAPPED,
+            id: &id,
+        };
+        let out = &mut self.report.text;
+        match &mapped {
+            Some(m) => {
+                self.report.mapped += 1;
+                report::write_row(out, &row, m.launches.as_deref(), art);
+            }
+            None => {
+                self.report.inactive += 1;
+                manifest.keep_source(key, &slot_file(dest, n, "source.json"));
+                row.status = UNSUPPORTED;
+                let why = known(&id).unmapped;
+                report::write_row(out, &row, None, format_args!("{art} ({why})"));
+            }
+        }
+        Ok(())
+    }
+
+    fn art(&self, action: &Action, id: &str, mapped: Option<&Mapping>, jpg: &Path) -> Art {
+        let Action { dir, manifest, key } = action;
+        let state = manifest
+            .field(&format!("{key}.State"), "integer")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let custom = manifest
+            .field(&format!("{key}.States.{state}.Image"), "string")
+            .filter(|s| !s.is_empty());
+        let image = if let Some(path) = &custom {
+            asset(dir, Path::new(path))
+        } else {
+            mapped.and_then(|m| m.music_icon).and_then(|name| {
+                asset(
+                    &self.plugins,
+                    Path::new(&format!("com.elgato.applemusic.sdPlugin/Images/{name}.png")),
+                )
+            })
+        };
+        if image.is_some_and(|p| open_streamdeck::artwork::panel_jpeg(&p, jpg).is_ok()) {
+            Art::Static
+        } else if custom.is_some() {
+            Art::CustomFailed
+        } else if let Some(d) = mapped.and_then(|m| glyph(id, &m.definition)) {
+            generated(&self.scratch, jpg, d)
+        } else {
+            Art::Blank
+        }
     }
 }
 
@@ -503,6 +602,15 @@ fn directory_id(name: &str) -> String {
     lower
 }
 
+// The Elgato profile id an import records, from the canonical source path.
+fn source_id(source: &Path) -> Option<String> {
+    source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| uuid(s))
+        .map(str::to_ascii_lowercase)
+}
+
 // Copy a manifest before reading it field by field: Elgato may rewrite the
 // source while it is running, and each field is a separate plutil read.
 fn snapshot(root: &Path, scratch: &Path, name: &str) -> io::Result<Option<Manifest>> {
@@ -517,14 +625,10 @@ fn snapshot(root: &Path, scratch: &Path, name: &str) -> io::Result<Option<Manife
     }))
 }
 
-fn convert(source: &Path, dest: &Path) -> io::Result<String> {
-    let scratch = dest.join(".import-scratch");
-    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
-    let manifest = snapshot(source, &scratch, "profile.json")?
-        .ok_or_else(|| io::Error::other("missing profile manifest"))?;
-    let pages = source.join("Profiles");
-    let mut dirs = BTreeMap::new();
-    for entry in fs::read_dir(&pages)? {
+// Every page and folder directory by id, each checked to be inside the source.
+fn read_pages(source: &Path, scratch: &Path) -> io::Result<Pages> {
+    let mut pages = Pages::new();
+    for entry in fs::read_dir(source.join("Profiles"))? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
@@ -533,27 +637,21 @@ fn convert(source: &Path, dest: &Path) -> io::Result<String> {
             continue;
         };
         let dir = entry.path();
-        let manifest = snapshot(&dir, &scratch, &format!("page-{}.json", dirs.len()))?;
-        if dirs.insert(id, Page { dir, manifest }).is_some() {
+        if !dir.canonicalize()?.starts_with(source) {
+            return Err(io::Error::other("page outside source profile"));
+        }
+        let manifest = snapshot(&dir, scratch, &format!("page-{}.json", pages.len()))?;
+        if pages.insert(id, Page { dir, manifest }).is_some() {
             return Err(io::Error::other("ambiguous page directory"));
         }
     }
-    if manifest.required("Device.Model", "string")? != "20GBA9901" {
-        return Err(io::Error::other("only MK.2 model 20GBA9901 is supported"));
-    }
+    Ok(pages)
+}
+
+// Listed pages become the root and page-NN layouts; every other page except the
+// Default one is a folder, named once here so names stay stable.
+fn plan(manifest: &Manifest, pages: &Pages) -> io::Result<Navigation> {
     let current = manifest.required("Pages.Current", "string")?;
-    let paths = Paths {
-        plugins: source
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or(source)
-            .join("Plugins"),
-        scratch,
-    };
-    let mut report = Report {
-        text: "Root is the active listed page (first listed page when none is active). Navigation uses the source page order.\nStatic art only. Page keys switch layouts; sleep blanks the deck until the next press. Audio changes once per press, not on hold.\n".into(),
-        ..Report::default()
-    };
     let ids = (0..manifest.count("Pages.Pages")?)
         .map(|i| {
             manifest
@@ -561,13 +659,13 @@ fn convert(source: &Path, dest: &Path) -> io::Result<String> {
                 .map(|s| s.to_ascii_lowercase())
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if ids.is_empty() {
+        return Err(io::Error::other("profile has no listed pages"));
+    }
     let active = ids
         .iter()
         .position(|id| id.eq_ignore_ascii_case(&current))
         .unwrap_or(0);
-    if ids.is_empty() {
-        return Err(io::Error::other("profile has no listed pages"));
-    }
     let mut queue = Vec::new();
     for (i, id) in ids.iter().enumerate() {
         if ids[..i].contains(id) {
@@ -586,85 +684,54 @@ fn convert(source: &Path, dest: &Path) -> io::Result<String> {
         .field("Pages.Default", "string")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let folders = dirs
+    let folders = pages
         .keys()
         .filter(|id| !ids.contains(id) && **id != default)
         .enumerate()
         .map(|(i, id)| (id.clone(), format!("folder-{:02}", i + 1)))
         .collect();
-    if let Some(id) = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| open_streamdeck::layout::uuid(s))
-    {
-        fs::write(
-            dest.join(open_streamdeck::layout::SOURCE_ID),
-            format!("{}\n", id.to_ascii_lowercase()),
-        )?;
-    }
-    let mut nav = Navigation {
+    let pins = (!ids.contains(&default) && pages.contains_key(&default)).then_some(default);
+    Ok(Navigation {
         device: manifest.field("Device.UUID", "string"),
-        pages: queue.iter().map(|(_, layout)| layout.clone()).collect(),
+        listed: queue.len(),
         folders,
         queue,
         index: 0,
-    };
-    while let Some((id, layout)) = nav.queue.get(nav.index).cloned() {
-        let page = dirs
-            .get(&id)
-            .ok_or_else(|| io::Error::other(format!("missing page {id:?}")))?;
-        if !page.dir.canonicalize()?.starts_with(source) {
-            return Err(io::Error::other("page outside source profile"));
-        }
-        let output = dest.join(&layout);
-        if layout != "." {
-            fs::create_dir(&output)?;
-        }
-        fs::write(
-            output.join(open_streamdeck::layout::PAGE_ID),
-            format!("{id}\n"),
-        )?;
-        writeln!(report.text, "\nPage {} -> {layout}", nav.index + 1).unwrap();
-        let mut occupied = [false; KEYS];
-        import_page(
-            page,
-            &output,
-            &paths,
-            &mut nav,
-            &mut report,
-            &mut occupied,
-            false,
-        )?;
-        if nav.index < nav.pages.len()
-            && !ids.contains(&default)
-            && let Some(pins) = dirs.get(&default)
-        {
-            if !pins.dir.canonicalize()?.starts_with(source) {
-                return Err(io::Error::other("pinned layout outside source profile"));
-            }
-            import_page(
-                pins,
-                &output,
-                &paths,
-                &mut nav,
-                &mut report,
-                &mut occupied,
-                true,
-            )?;
-        }
-        nav.index += 1;
+        pins,
+    })
+}
+
+fn convert(source: &Path, dest: &Path) -> io::Result<String> {
+    let scratch = dest.join(".import-scratch");
+    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    let manifest = snapshot(source, &scratch, "profile.json")?
+        .ok_or_else(|| io::Error::other("missing profile manifest"))?;
+    let pages = read_pages(source, &scratch)?;
+    if manifest.required("Device.Model", "string")? != "20GBA9901" {
+        return Err(io::Error::other("only MK.2 model 20GBA9901 is supported"));
     }
-    writeln!(
-        report.text,
-        "\nSummary: {} mapped, {} inactive across {} layouts.",
-        report.mapped,
-        report.inactive,
-        nav.queue.len()
-    )
-    .unwrap();
-    fs::remove_dir_all(&paths.scratch)?;
-    fs::write(dest.join(REPORT), &report.text)?;
-    Ok(report.text)
+    let nav = plan(&manifest, &pages)?;
+    if let Some(id) = source_id(source) {
+        fs::write(dest.join(SOURCE_ID), format!("{id}\n"))?;
+    }
+    let importer = Importer {
+        plugins: source
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(source)
+            .join("Plugins"),
+        scratch: scratch.clone(),
+        nav,
+        report: Report {
+            text: "Root is the active listed page (first listed page when none is active). Navigation uses the source page order.\nStatic art only. Page keys switch layouts; sleep blanks the deck until the next press. Audio changes once per press, not on hold.\n".into(),
+            mapped: 0,
+            inactive: 0,
+        },
+    };
+    let text = importer.run(&pages, dest)?;
+    fs::remove_dir_all(&scratch)?;
+    fs::write(dest.join(REPORT), &text)?;
+    Ok(text)
 }
 
 fn import(source: &Path, dest: &Path) -> io::Result<String> {
@@ -746,13 +813,18 @@ mod tests {
     fn field_strips_only_the_plutil_terminator() {
         let dir = scratch("field");
         let json = dir.join("m.json");
-        fs::write(&json, r#"{"plain":"x","newline":"x\n","empty":"","n":5}"#).unwrap();
+        fs::write(
+            &json,
+            r#"{"plain":"x","newline":"x\n","empty":"","n":5,"k":{"Settings":{"n":7}}}"#,
+        )
+        .unwrap();
         let m = Manifest::at(json);
         assert_eq!(m.field("plain", "string").as_deref(), Some("x"));
         assert_eq!(m.field("newline", "string").as_deref(), Some("x\n"));
         assert_eq!(m.field("empty", "string").as_deref(), Some(""));
         assert_eq!(m.field("n", "integer").as_deref(), Some("5"));
         assert_eq!(m.field("n", "string"), None);
+        assert_eq!(m.setting("k", "n", "integer").as_deref(), Some("7"));
     }
 
     #[test]
@@ -762,26 +834,46 @@ mod tests {
         let d = "M19 36h34";
         assert_eq!(
             generated(&dir.join("missing"), &jpg, d),
+            Art::GeneratedFailed
+        );
+        assert_eq!(
+            Art::GeneratedFailed.to_string(),
             "generated icon not converted"
         );
         assert!(!jpg.exists());
-        assert_eq!(generated(&dir, &jpg, d), "generated icon");
+        assert_eq!(generated(&dir, &jpg, d), Art::Generated);
         assert!(jpg.is_file());
+    }
+
+    #[test]
+    fn glyphs_come_from_the_id_or_the_parsed_audio_binding() {
+        let volume = |op| format!("deck:audio\noutput\nUSB:S\nS\n{op}\n");
+        assert_eq!(glyph("x", &volume("adjust\n-4")), Some("M19 36h34"));
+        assert_eq!(glyph("x", &volume("adjust\n4")), Some("M19 36h34M36 19v34"));
+        assert_eq!(glyph("x", &volume("mute")).map(|d| &d[..3]), Some("M23"));
+        assert_eq!(glyph("x", "deck:page\n.\n"), None);
+        assert_eq!(glyph("x", "not an action\n"), None);
+        assert_eq!(
+            glyph("com.elgato.streamdeck.page.next", "deck:page\n.\n"),
+            known("com.elgato.streamdeck.page.next").glyph
+        );
+        assert!(known("com.example.plugin").glyph.is_none());
     }
 
     #[test]
     fn music_play_pause_is_the_controller_toggle() {
         let mut nav = Navigation {
             device: None,
-            pages: Vec::new(),
+            listed: 0,
             folders: BTreeMap::new(),
             queue: Vec::new(),
             index: 0,
+            pins: None,
         };
         let page = Manifest::at(PathBuf::from("/nonexistent"));
         let m = mapping(&page, "key", "com.elgato.applemusic.play", &mut nav).unwrap();
         assert_eq!(
-            open_streamdeck::layout::arguments(&m.definition).unwrap(),
+            arguments(&m.definition).unwrap(),
             open_streamdeck::layout::MUSIC_TOGGLE
         );
     }

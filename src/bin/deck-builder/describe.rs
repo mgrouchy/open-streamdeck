@@ -1,11 +1,7 @@
-use super::{
-    library::child_label,
-    model::{Key, chord, imported_name},
-    shortcut,
-};
+use super::{library::child_label, model::Key, shortcut};
 use open_streamdeck::{
-    audio::{Control, Operation},
-    layout::{plugin_dir, slot_name},
+    audio::Operation,
+    layout::{Binding, MODIFIERS, plugin_dir, slot_name},
 };
 use std::path::Path;
 
@@ -75,22 +71,329 @@ const KEY_NAMES: &[(&str, &str, &str)] = &[
     ("111", "F12", "F12"),
 ];
 
-pub fn key_symbol(code: &str) -> Option<&'static str> {
-    KEY_NAMES.iter().find(|k| k.0 == code).map(|k| k.1)
+// Modifiers in the order macOS menus list them, with their symbols.
+const HELD: [(&str, &str); 4] = [
+    ("control", "⌃"),
+    ("option", "⌥"),
+    ("shift", "⇧"),
+    ("command", "⌘"),
+];
+
+fn flag(modifier: &str) -> u64 {
+    MODIFIERS
+        .iter()
+        .find(|(name, _)| *name == modifier)
+        .map_or(0, |(_, flag)| *flag)
 }
 
-// "Control + Left Arrow", in the order macOS menus list modifiers.
-fn chord_words(code: &str, held: impl Fn(&str) -> bool) -> String {
-    let mut words: Vec<String> = ["control", "option", "shift", "command"]
-        .into_iter()
-        .filter(|m| held(m))
-        .map(|m| m[..1].to_uppercase() + &m[1..])
-        .collect();
-    words.push(match KEY_NAMES.iter().find(|k| k.0 == code) {
-        Some(k) => k.2.into(),
-        None => format!("key code {code}"),
-    });
-    words.join(" + ")
+// A chord as symbols, "⌃←", and as words, "Control + Left Arrow".
+fn chord(code: &str, flags: u64) -> (String, String) {
+    let held = HELD.iter().filter(|(name, _)| flags & flag(name) != 0);
+    let mut symbols: String = held.clone().map(|(_, symbol)| *symbol).collect();
+    let mut words: Vec<String> = held.map(|(m, _)| m[..1].to_uppercase() + &m[1..]).collect();
+    match KEY_NAMES.iter().find(|k| k.0 == code) {
+        Some(&(_, symbol, word)) => {
+            symbols.push_str(symbol);
+            words.push(word.into())
+        }
+        None => {
+            symbols.push_str(&format!("Key {code}"));
+            words.push(format!("key code {code}"))
+        }
+    }
+    (symbols, words.join(" + "))
+}
+
+// The glyph a keycap without artwork shows.
+#[derive(Clone, Copy)]
+pub enum Legend {
+    Moon,
+    Globe,
+    Speaker,
+    Mic,
+    Next,
+    Back,
+    Command,
+    Plus,
+    Warning,
+    Unmapped,
+    Live,
+}
+
+// Elgato actions the importer keeps inactive: id, name, short name and glyph.
+const ELGATO: &[(&str, &str, &str, Legend)] = &[
+    (
+        "com.elgato.streamdeck.system.sleep",
+        "Deck sleep",
+        "Sleep",
+        Legend::Moon,
+    ),
+    (
+        "com.elgato.volume-controller.output-device-control",
+        "Output audio",
+        "Output",
+        Legend::Speaker,
+    ),
+    (
+        "com.elgato.volume-controller.input-device-control",
+        "Input audio",
+        "Input",
+        Legend::Mic,
+    ),
+    (
+        "com.elgato.streamdeck.page.next",
+        "Next page",
+        "Next page",
+        Legend::Next,
+    ),
+    (
+        "com.elgato.streamdeck.page.previous",
+        "Previous page",
+        "Previous page",
+        Legend::Back,
+    ),
+    ("com.nuagic.myip.action", "My IP", "My IP", Legend::Globe),
+];
+
+fn imported(id: &str) -> (&str, &str, Legend) {
+    ELGATO
+        .iter()
+        .find(|e| e.0 == id)
+        .map_or((id, id, Legend::Unmapped), |&(_, name, short, legend)| {
+            (name, short, legend)
+        })
+}
+
+pub fn legend(key: &Key) -> Legend {
+    if key.invalid() {
+        return Legend::Warning;
+    }
+    if let Some(id) = key.missing_import() {
+        return imported(id).2;
+    }
+    match key.binding() {
+        _ if key.args.is_empty() => Legend::Plus,
+        Some(Binding::Plugin { live: true, .. }) => Legend::Live,
+        _ => Legend::Command,
+    }
+}
+
+// How one binding reads: the caption under its key, a shorter one for narrow keys,
+// and plain sentences for the inspector.
+pub struct Described {
+    pub caption: String,
+    pub short: String,
+    pub sentences: Vec<String>,
+}
+
+fn said(
+    caption: impl Into<String>,
+    short: impl Into<String>,
+    sentence: impl Into<String>,
+) -> Described {
+    Described {
+        caption: caption.into(),
+        short: short.into(),
+        sentences: vec![sentence.into()],
+    }
+}
+
+fn with(args: &[String]) -> String {
+    match args {
+        [] => String::new(),
+        _ => format!(" with {}", args.join(" ")),
+    }
+}
+
+pub fn describe(binding: &Binding) -> Described {
+    let same = |caption: String, sentence: String| said(caption.clone(), caption, sentence);
+    match *binding {
+        Binding::Blank => said(
+            "Deck sleep",
+            "Sleep",
+            "Turns the deck's screen off until the next key press.",
+        ),
+        Binding::Back => said("Back", "Back", "Returns to the page that opened this one."),
+        Binding::Profile(_) => said(
+            "Switch profile",
+            "Profile",
+            "Shows another imported profile on the deck.",
+        ),
+        Binding::Page(".") => said("Main page", "Main page", "Shows this profile's first page."),
+        Binding::Page(page) => {
+            let label = child_label(page).unwrap_or_else(|| page.into());
+            let sentence = format!("Shows {label} of this profile.");
+            same(label, sentence)
+        }
+        Binding::Folder(folder) => {
+            let label = child_label(folder).unwrap_or_else(|| folder.into());
+            let sentence = format!("Opens {label}; its Back key returns here.");
+            same(label, sentence)
+        }
+        Binding::Key { code, flags } => {
+            let (symbols, words) = chord(&code.to_string(), flags);
+            let sentence = format!("Presses {words} ({symbols}) on this Mac.");
+            same(symbols, sentence)
+        }
+        Binding::Audio(c) => {
+            let side = if c.input { "input" } else { "output" };
+            match c.operation {
+                Operation::Adjust(step) => same(
+                    format!("Volume {step:+}"),
+                    format!("Volume {step:+} on {} {side}.", c.name),
+                ),
+                Operation::ToggleMute => said(
+                    format!("Mute {side}"),
+                    format!("Mute {}", if c.input { "in" } else { "out" }),
+                    format!("Mute or unmute {} {side}.", c.name),
+                ),
+            }
+        }
+        Binding::Plugin {
+            name,
+            live: false,
+            args,
+        } => said(
+            format!("Plugin: {name}"),
+            name,
+            format!("Runs plugins/{name}/run{} on each press.", with(args)),
+        ),
+        Binding::Plugin {
+            name,
+            live: true,
+            args,
+        } => Described {
+            caption: format!("Live plugin: {name}"),
+            short: name.into(),
+            sentences: vec![
+                format!(
+                    "Runs plugins/{name}/live{} while this page is shown.",
+                    with(args)
+                ),
+                "The plugin draws this key's face at runtime and is told about presses.".into(),
+            ],
+        },
+        Binding::Exec(args) => program(args),
+    }
+}
+
+// The app an "open -a" action opens.
+pub fn app(args: &[String]) -> Option<&str> {
+    match args {
+        [open, flag, app] if open == "/usr/bin/open" && flag == "-a" => Some(app),
+        _ => None,
+    }
+}
+
+fn program(args: &[String]) -> Described {
+    if let Some(name) = shortcut::name(args) {
+        return said(
+            format!("Shortcut: {name}"),
+            name,
+            format!("Runs the shortcut “{name}” from the Shortcuts app."),
+        );
+    }
+    if let Some(app) = app(args) {
+        return said(app, app, format!("Opens the app {app}."));
+    }
+    match args {
+        [osa, flag, script] if osa == "/usr/bin/osascript" && flag == "-e" => {
+            if let Some(command) = script.strip_prefix("tell application \"Music\" to ") {
+                let (caption, short, sentence) = match command {
+                    "playpause" => ("Play / pause", "Play", "Plays or pauses Music."),
+                    "next track" => ("Next track", "Next", "Skips to the next track in Music."),
+                    "previous track" => {
+                        ("Previous track", "Previous", "Goes back a track in Music.")
+                    }
+                    "set shuffle enabled to not (shuffle enabled)" => {
+                        ("Shuffle", "Shuffle", "Turns shuffle on or off in Music.")
+                    }
+                    _ => ("Music", "Music", "Runs an AppleScript command for Music."),
+                };
+                return said(caption, short, sentence);
+            }
+            if let Some(keys) =
+                script.strip_prefix("tell application \"System Events\" to key code ")
+            {
+                let (code, mods) = keys.split_once(" using ").unwrap_or((keys, ""));
+                let flags = MODIFIERS
+                    .iter()
+                    .filter(|(m, _)| mods.contains(&format!("{m} down")))
+                    .fold(0, |flags, (_, flag)| flags | flag);
+                let (symbols, words) = chord(code, flags);
+                let sentence = format!("Presses {words} ({symbols}) through System Events.");
+                return said(symbols.clone(), symbols, sentence);
+            }
+            said("AppleScript", "AppleScript", "Runs an AppleScript.")
+        }
+        [exe, rest @ ..] => {
+            let name = Path::new(exe)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let count = match rest.len() {
+                0 => String::new(),
+                1 => " with 1 argument".into(),
+                n => format!(" with {n} arguments"),
+            };
+            let sentence = format!("Runs {name}{count}.");
+            said(name.clone(), name, sentence)
+        }
+        [] => Described {
+            caption: String::new(),
+            short: String::new(),
+            sentences: vec![],
+        },
+    }
+}
+
+// The binding a key describes. Every saved action parses; anything else reads as a
+// plain program.
+fn action(key: &Key) -> Binding<'_> {
+    key.binding().unwrap_or(Binding::Exec(&key.args))
+}
+
+// The caption under a key in every state, and a shorter one for narrow keys.
+pub fn names(key: &Key) -> (String, String) {
+    let same = |s: &str| (s.to_owned(), s.to_owned());
+    if key.invalid() {
+        return same("Repair key");
+    }
+    if let Some(id) = key.missing_import() {
+        let (name, short, _) = imported(id);
+        return (name.into(), short.into());
+    }
+    if key.args.is_empty() {
+        return same(if key.icon.is_some() {
+            "Artwork"
+        } else {
+            "Empty"
+        });
+    }
+    let described = describe(&action(key));
+    (described.caption, described.short)
+}
+
+pub fn caption(key: &Key) -> String {
+    names(key).0
+}
+
+pub fn summary(key: &Key) -> String {
+    let action = if let Some(error) = &key.action_error {
+        format!("Invalid action: {error}")
+    } else if !key.args.is_empty() {
+        key.args.join(" | ")
+    } else if let Some(id) = &key.unsupported {
+        let name = imported(id).0;
+        format!("Needs replacement: {name} (imported). Press a to assign.")
+    } else {
+        "No action".to_owned()
+    };
+    match &key.icon_error {
+        Some(error) => format!("Invalid icon: {error}; {action}"),
+        None => action,
+    }
 }
 
 const ASSIGN: &str =
@@ -107,7 +410,7 @@ pub fn explain(key: &Key, n: usize) -> (&'static str, Vec<String>) {
         return (
             "NEEDS REPAIR",
             vec![
-                key.summary(),
+                summary(key),
                 "Fix it with a (command) or i (icon), or remove the broken part with d.".into(),
             ],
         );
@@ -116,7 +419,7 @@ pub fn explain(key: &Key, n: usize) -> (&'static str, Vec<String>) {
         let mut lines = vec![
             format!(
                 "{} was imported from Elgato but cannot run here.",
-                imported_name(id)
+                imported(id).0
             ),
             format!("Next: {}", ASSIGN.replacen("Assign", "assign", 1)),
         ];
@@ -138,125 +441,18 @@ pub fn explain(key: &Key, n: usize) -> (&'static str, Vec<String>) {
         }
         return ("NOT ASSIGNED", lines);
     }
-    ("WHAT IT DOES", action(&key.args))
+    let binding = action(key);
+    let mut lines = describe(&binding).sentences;
+    if let Binding::Plugin { name, live, .. } = binding {
+        lines.extend(installed(name, if live { "live" } else { "run" }));
+    }
+    ("WHAT IT DOES", lines)
 }
 
-fn plugin(name: &str, entry: &str) -> Option<String> {
+fn installed(name: &str, entry: &str) -> Option<String> {
     let dir = plugin_dir(name)?;
     (!dir.join(entry).is_file())
         .then(|| format!("Not installed: {}/{entry} is missing.", dir.display()))
-}
-
-fn action(args: &[String]) -> Vec<String> {
-    if let Some(name) = shortcut::name(args) {
-        return vec![format!(
-            "Runs the shortcut “{name}” from the Shortcuts app."
-        )];
-    }
-    let one = |s: String| vec![s];
-    match args {
-        [cmd] if cmd == "deck:blank" => {
-            one("Turns the deck's screen off until the next key press.".into())
-        }
-        [cmd] if cmd == "deck:back" => one("Returns to the page that opened this one.".into()),
-        [cmd, _] if cmd == "deck:profile" => {
-            one("Shows another imported profile on the deck.".into())
-        }
-        [cmd, target] if cmd == "deck:page" && target == "." => {
-            one("Shows this profile's first page.".into())
-        }
-        [cmd, target] if cmd == "deck:page" => one(format!(
-            "Shows {} of this profile.",
-            child_label(target).unwrap_or_else(|| target.clone())
-        )),
-        [cmd, target] if cmd == "deck:folder" => one(format!(
-            "Opens {}; its Back key returns here.",
-            child_label(target).unwrap_or_else(|| target.clone())
-        )),
-        [cmd, code, mods @ ..] if cmd == "deck:key" => one(format!(
-            "Presses {} ({}) on this Mac.",
-            chord_words(code, |m| mods.iter().any(|x| x == m)),
-            chord(code, |m| mods.iter().any(|x| x == m))
-        )),
-        [cmd, rest @ ..] if cmd == "deck:audio" => {
-            let Some(c) = Control::parse(rest) else {
-                return one("Audio control".into());
-            };
-            let side = if c.input { "input" } else { "output" };
-            one(match c.operation {
-                Operation::Adjust(step) => format!("Volume {step:+} on {} {side}.", c.name),
-                Operation::ToggleMute => format!("Mute or unmute {} {side}.", c.name),
-            })
-        }
-        [cmd, name, rest @ ..] if cmd == "deck:plugin" => {
-            let mut lines = vec![format!(
-                "Runs plugins/{name}/run{} on each press.",
-                with(rest)
-            )];
-            lines.extend(plugin(name, "run"));
-            lines
-        }
-        [cmd, name, rest @ ..] if cmd == "deck:live" => {
-            let mut lines = vec![
-                format!(
-                    "Runs plugins/{name}/live{} while this page is shown.",
-                    with(rest)
-                ),
-                "The plugin draws this key's face at runtime and is told about presses.".into(),
-            ];
-            lines.extend(plugin(name, "live"));
-            lines
-        }
-        [open, flag, app] if open == "/usr/bin/open" && flag == "-a" => {
-            one(format!("Opens the app {app}."))
-        }
-        [osa, flag, script] if osa == "/usr/bin/osascript" && flag == "-e" => {
-            if let Some(command) = script.strip_prefix("tell application \"Music\" to ") {
-                return one(match command {
-                    "playpause" => "Plays or pauses Music.",
-                    "next track" => "Skips to the next track in Music.",
-                    "previous track" => "Goes back a track in Music.",
-                    "set shuffle enabled to not (shuffle enabled)" => {
-                        "Turns shuffle on or off in Music."
-                    }
-                    _ => "Runs an AppleScript command for Music.",
-                }
-                .into());
-            }
-            if let Some(keys) =
-                script.strip_prefix("tell application \"System Events\" to key code ")
-            {
-                let (code, mods) = keys.split_once(" using ").unwrap_or((keys, ""));
-                let held = |m: &str| mods.contains(&format!("{m} down"));
-                return one(format!(
-                    "Presses {} ({}) through System Events.",
-                    chord_words(code, held),
-                    chord(code, held)
-                ));
-            }
-            one("Runs an AppleScript.".into())
-        }
-        [exe, rest @ ..] => {
-            let name = Path::new(exe)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            let count = match rest.len() {
-                0 => String::new(),
-                1 => " with 1 argument".into(),
-                n => format!(" with {n} arguments"),
-            };
-            one(format!("Runs {name}{count}."))
-        }
-        [] => vec![],
-    }
-}
-
-fn with(args: &[String]) -> String {
-    match args {
-        [] => String::new(),
-        _ => format!(" with {}", args.join(" ")),
-    }
 }
 
 #[cfg(test)]
@@ -264,9 +460,10 @@ mod tests {
     use super::*;
 
     fn bound(lines: &[&str]) -> Key {
-        let mut key = Key::default();
-        key.args = lines.iter().map(|&s| s.to_owned()).collect();
-        key
+        Key {
+            args: lines.iter().map(|&s| s.to_owned()).collect(),
+            ..Key::default()
+        }
     }
 
     fn said(lines: &[&str]) -> String {
@@ -317,7 +514,8 @@ mod tests {
         assert!(said(&["deck:folder", "folder-01"]).starts_with("Opens Folder 1; "));
         assert!(said(&["deck:back"]).starts_with("Returns to the page"));
         assert!(said(&["deck:blank"]).starts_with("Turns the deck's screen off"));
-        assert!(said(&["deck:profile", "x"]).starts_with("Shows another imported profile"));
+        let profile = said(&["deck:profile", "01234567-89ab-cdef-0123-456789abcdef"]);
+        assert!(profile.starts_with("Shows another imported profile"));
         assert_eq!(
             said(&[
                 "/usr/bin/osascript",
@@ -345,11 +543,11 @@ mod tests {
         assert!(live.starts_with("Runs plugins/clock/live while this page is shown."));
         assert!(live.contains("draws this key's face") && live.contains("Not installed"));
         assert_eq!(
-            bound(&["deck:live", "clock"]).caption(),
+            caption(&bound(&["deck:live", "clock"])),
             "Live plugin: clock"
         );
         assert_eq!(
-            bound(&["deck:plugin", "notify"]).caption(),
+            caption(&bound(&["deck:plugin", "notify"])),
             "Plugin: notify"
         );
     }
@@ -359,8 +557,10 @@ mod tests {
         let (heading, lines) = explain(&Key::default(), 4);
         assert_eq!(heading, "NOT ASSIGNED");
         assert!(lines[1].contains("or plugin (a, then deck:plugin NAME)"));
-        let mut kept = Key::default();
-        kept.source = true;
+        let kept = Key {
+            source: true,
+            ..Key::default()
+        };
         assert!(
             explain(&kept, 4)
                 .1

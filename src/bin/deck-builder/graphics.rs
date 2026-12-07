@@ -1,4 +1,4 @@
-use super::preview::Preview;
+use super::{preview::Preview, theme::at};
 use std::{
     cell::Cell,
     env,
@@ -141,6 +141,23 @@ fn place_kitty(out: &mut String, image: &Preview, n: usize, cols: usize, rows: u
     }
 }
 
+// An image `side` columns wide at column x, row y: a bitmap when the terminal shows
+// them, half blocks otherwise.
+pub fn draw_image(f: &mut String, img: &Preview, n: usize, x: usize, y: usize, side: usize) {
+    if enabled() {
+        at(f, y, x);
+        place(f, img, n, side, side / 2)
+    } else {
+        for dy in (0..side).step_by(2) {
+            at(f, y + dy / 2, x);
+            for dx in 0..side {
+                let [r, g, b] = img.sample(dx, dy, side);
+                let [r2, g2, b2] = img.sample(dx, dy + 1, side);
+                write!(f, "\x1b[38;2;{r};{g};{b};48;2;{r2};{g2};{b2}m▀").unwrap()
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

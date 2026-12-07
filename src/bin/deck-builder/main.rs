@@ -4,23 +4,26 @@ mod form;
 mod geometry;
 mod graphics;
 mod help;
+mod icons;
 mod inspector;
 mod keycap;
 mod library;
+mod list;
 mod model;
 mod picker;
 mod preview;
+mod scratch;
 mod screen;
 mod shortcut;
 mod slots;
 mod terminal;
 mod theme;
 
-use edit::{Copied, Session};
+use edit::{Copied, Form, Session};
 use library::Library;
 use model::Key;
 use picker::{Pick, Picker};
-use screen::{Command as Do, Grid};
+use screen::{Action, Grid, Status};
 use std::{
     env, fs,
     io::{self, IsTerminal},
@@ -85,11 +88,11 @@ fn choose(
                         if lib.root.join(&v[0]).try_exists()? {
                             return Err(io::Error::other("That profile already exists"));
                         }
-                        Ok(())
+                        Ok(v[0].clone())
                     },
                 )?;
                 let Some(name) = name else { continue };
-                match direct_layout(&lib.root.join(&name[0]), true) {
+                match direct_layout(&lib.root.join(name), true) {
                     Ok(dir) => dir,
                     Err(e) => {
                         picker.status = e.to_string();
@@ -112,31 +115,77 @@ fn choose(
     }
 }
 
-fn start_blocked(keys: &[Key], grid: &mut Grid) -> Option<String> {
+fn start_blocked(keys: &[Key], grid: &mut Grid) -> Option<Status> {
     let i = keys.iter().position(Key::invalid)?;
     grid.invalidate();
     grid.selected = i;
-    Some(format!(
+    Some(Status::Blocked(format!(
         "Start blocked: repair or remove invalid data on key {:02}",
         i + 1
-    ))
+    )))
 }
 // The controller's own check also covers what the editor does not show, such as reachable pages.
-fn controller_check(binary: &Path, dir: &Path) -> Result<(), String> {
+fn controller_check(binary: &Path, dir: &Path) -> Result<(), Status> {
     let out = Command::new(binary)
         .arg("check")
         .arg(dir)
         .output()
-        .map_err(|e| format!("Cannot check with {}: {e}", binary.display()))?;
+        .map_err(|e| Status::Failed(format!("Cannot check with {}: {e}", binary.display())))?;
     if out.status.success() {
         return Ok(());
     }
     let message = String::from_utf8_lossy(&out.stderr);
     let first = message.lines().find(|l| !l.trim().is_empty());
-    Err(format!(
+    Err(Status::Blocked(format!(
         "Start blocked: {}",
         first.unwrap_or("controller check failed")
-    ))
+    )))
+}
+
+// Checks the layout as the controller will read it and asks how to run it: the command
+// that hands the deck over, or why it cannot start.
+fn start(
+    t: &mut Terminal,
+    session: &mut Session,
+    grid: &mut Grid,
+    label: &str,
+) -> io::Result<Result<Command, Status>> {
+    if let Some(blocked) = start_blocked(&session.keys, grid) {
+        return Ok(Err(blocked));
+    }
+    let title =
+        format!("Type run (foreground) or daemon (background). Quit Elgato first. Layout: {label}");
+    let Some(mode) = form::input(
+        t,
+        &title,
+        vec![],
+        false,
+        || grid.draw(&session.keys, label, &Status::default()),
+        |v| match v[0].as_str() {
+            "run" => Ok(&["run"][..]),
+            "daemon" => Ok(&["daemon", "start"][..]),
+            _ => Err(io::Error::other("Type run or daemon, or cancel")),
+        },
+    )?
+    else {
+        return Ok(Err(Status::Info("Start cancelled".into())));
+    };
+    // Validate what the controller will actually read, including external edits made
+    // while the confirmation form was open.
+    grid.invalidate();
+    match model::load(&session.dir) {
+        Ok(fresh) => session.keys = fresh,
+        Err(e) => return Ok(Err(Status::Failed(e.to_string()))),
+    }
+    if let Some(blocked) = start_blocked(&session.keys, grid) {
+        return Ok(Err(blocked));
+    }
+    let binary = env::current_exe()?.with_file_name("open-streamdeck");
+    Ok(controller_check(&binary, &session.dir).map(|()| {
+        let mut launch = Command::new(&binary);
+        launch.args(mode).arg(&session.dir);
+        launch
+    }))
 }
 
 fn run() -> io::Result<()> {
@@ -181,104 +230,79 @@ fn run() -> io::Result<()> {
     let mut session = Session::new(dir, keys);
     let mut copied: Copied = None;
     let mut grid = Grid::default();
-    let mut status = String::new();
+    let mut status = Status::default();
     loop {
         let dir = session.dir.clone();
         let label = library::title(dir.strip_prefix(&lib.root).unwrap_or(&dir));
         let label = label.as_str();
-        let command = match grid.browse(&mut t, &session.keys, label, &status)? {
-            Do::Move(from, to) => {
+        let action = match grid.browse(&mut t, &session.keys, label, &status)? {
+            screen::Command::Move(from, to) => {
                 status = session.exchange(&mut grid, from, to);
                 continue;
             }
-            Do::Key(c) => c,
+            screen::Command::Do(action) => action,
         };
-        match command {
-            'q' => return Ok(()),
-            'p' => {
+        let form: Form = match action {
+            Action::Quit => return Ok(()),
+            Action::Profiles => {
                 grid.invalidate();
                 match choose(&mut t, &lib, Some(&dir)) {
                     // Undo history belongs to the layout being edited; reopening it keeps it.
                     Ok(Some((chosen, keys))) if chosen == dir => {
                         session.keys = keys;
-                        status.clear()
+                        status = Status::default()
                     }
                     Ok(Some((chosen, keys))) => {
-                        status = if session.has_history() {
+                        status = Status::Info(if session.has_history() {
                             format!(
                                 "Undo history for {label} cleared: undo applies to the layout being edited"
                             )
                         } else {
                             String::new()
-                        };
+                        });
                         session = Session::new(chosen, keys);
                         grid = Grid::default();
                     }
                     Ok(None) => (),
-                    Err(e) => status = e.to_string(),
+                    Err(e) => status = Status::Failed(e.to_string()),
                 }
+                continue;
             }
-            's' => {
-                if let Some(blocked) = start_blocked(&session.keys, &mut grid) {
-                    status = blocked;
-                    continue;
-                }
-                let title = format!(
-                    "Type run (foreground) or daemon (background). Quit Elgato first. Layout: {label}"
-                );
-                let Some(answer) = form::input(
-                    &mut t,
-                    &title,
-                    vec![],
-                    false,
-                    || grid.draw(&session.keys, label, ""),
-                    |v| {
-                        if matches!(v[0].as_str(), "run" | "daemon") {
-                            Ok(())
-                        } else {
-                            Err(io::Error::other("Type run or daemon, or cancel"))
-                        }
-                    },
-                )?
-                else {
-                    status = "Start cancelled".into();
-                    continue;
-                };
-                // Validate what the controller will actually read, including external edits
-                // made while the confirmation form was open.
-                grid.invalidate();
-                match model::load(&dir) {
-                    Ok(fresh) => session.keys = fresh,
-                    Err(e) => {
-                        status = e.to_string();
-                        continue;
+            Action::Start => {
+                status = match start(&mut t, &mut session, &mut grid, label)? {
+                    Err(why) => why,
+                    Ok(mut launch) => {
+                        drop(t);
+                        // exec skips destructors: remove undo and clipboard files first.
+                        session.discard_history();
+                        copied = None;
+                        let err = launch.exec();
+                        t = Terminal::enter()?;
+                        let binary = Path::new(launch.get_program()).display();
+                        Status::Failed(format!("Cannot start {binary}: {err}"))
                     }
-                }
-                if let Some(blocked) = start_blocked(&session.keys, &mut grid) {
-                    status = blocked;
-                    continue;
-                }
-                let binary = env::current_exe()?.with_file_name("open-streamdeck");
-                if let Err(blocked) = controller_check(&binary, &dir) {
-                    status = blocked;
-                    continue;
-                }
-                drop(t);
-                // exec skips destructors: remove undo and clipboard files first.
-                session = Session::new(dir.clone(), std::mem::take(&mut session.keys));
-                copied = None;
-                let mut launch = Command::new(&binary);
-                if answer[0] == "daemon" {
-                    launch.args(["daemon", "start"]);
-                } else {
-                    launch.arg("run");
-                }
-                let err = launch.arg(&dir).exec();
-                status = format!("Cannot start {}: {err}", binary.display());
-                t = Terminal::enter()?;
+                };
+                continue;
             }
-            _ => status = session.apply(&mut t, command, &mut grid, label, &mut copied),
-        }
+            Action::Undo => {
+                status = session.undo(&mut grid);
+                continue;
+            }
+            Action::Copy => {
+                status = session.copy(&grid, &mut copied);
+                continue;
+            }
+            Action::Paste => {
+                status = session.paste(&mut grid, &copied);
+                continue;
+            }
+            Action::Command => edit::command,
+            Action::App => edit::app,
+            Action::Shortcut => edit::shortcut,
+            Action::Icon => edit::icon,
+            Action::Remove => edit::remove,
+        };
+        status = session.edit(&mut t, &mut grid, label, form);
     }
 }
 fn main() -> ExitCode {

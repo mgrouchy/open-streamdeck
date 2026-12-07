@@ -1,4 +1,5 @@
 use super::{
+    describe::{Legend, legend},
     model::Key,
     preview::{Preview, mix},
     theme::BED_RGB,
@@ -29,38 +30,7 @@ fn path(p: Point, points: &[Point]) -> f32 {
         .fold(f32::INFINITY, f32::min)
 }
 
-#[derive(Clone, Copy)]
-enum Legend {
-    Moon,
-    Globe,
-    Speaker,
-    Mic,
-    Next,
-    Back,
-    Command,
-    Plus,
-    Warning,
-    Unmapped,
-    Live,
-}
 impl Legend {
-    fn for_key(key: &Key) -> Self {
-        if key.invalid() {
-            return Self::Warning;
-        }
-        match key.missing_import() {
-            Some("com.elgato.streamdeck.system.sleep") => Self::Moon,
-            Some("com.nuagic.myip.action") => Self::Globe,
-            Some("com.elgato.volume-controller.output-device-control") => Self::Speaker,
-            Some("com.elgato.volume-controller.input-device-control") => Self::Mic,
-            Some("com.elgato.streamdeck.page.next") => Self::Next,
-            Some("com.elgato.streamdeck.page.previous") => Self::Back,
-            Some(_) => Self::Unmapped,
-            None if key.args.is_empty() => Self::Plus,
-            None if key.args[0] == "deck:live" => Self::Live,
-            None => Self::Command,
-        }
-    }
     fn distance(self, p: Point) -> f32 {
         let (x, y) = p;
         match self {
@@ -133,7 +103,7 @@ impl Legend {
 // A chrome layer for the editor only, `scale` output pixels per panel pixel.
 // Zoom shows the actual unframed panel JPEG.
 pub fn render(key: &Key, scale: usize) -> Preview {
-    let legend = Legend::for_key(key);
+    let legend = legend(key);
     let (top, bottom, ink) = if key.invalid() {
         ([62, 39, 48], [33, 27, 34], [250, 155, 170])
     } else if key.needs_replacement() {

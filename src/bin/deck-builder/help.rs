@@ -1,5 +1,5 @@
 use super::{
-    screen::frame,
+    graphics,
     terminal::{self, Event, Terminal},
     theme::*,
 };
@@ -54,6 +54,7 @@ pub fn show(t: &mut Terminal, screen: &str, groups: &[(&str, &[Entry])]) -> io::
         draw(screen, groups)?;
         match t.event()? {
             Event::Resize | Event::Release(..) | Event::Drag(..) | Event::Other => (),
+            Event::Redraw => graphics::forget(),
             _ => return Ok(()),
         }
     }
@@ -110,15 +111,7 @@ fn draw(screen: &str, groups: &[(&str, &[Entry])]) -> io::Result<()> {
             field(&mut f, y, x, keys + room, key, CANVAS, MUTED);
         } else {
             field(&mut f, y, x, keys, key, CANVAS, LILAC);
-            field(
-                &mut f,
-                y,
-                x + keys,
-                room,
-                &super::screen::short(what, room),
-                CANVAS,
-                FG,
-            );
+            field(&mut f, y, x + keys, room, &short(what, room), CANVAS, FG);
         }
     }
     let close = hints(&[("Any key", "Go back")]);

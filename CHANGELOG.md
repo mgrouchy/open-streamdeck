@@ -7,6 +7,7 @@
 - Actions and plugins no longer inherit an ignored SIGHUP. A plugin's long non-`image` output no longer closes its pipe.
 - A failed image write no longer disables the deck until it is replugged; faces are repainted at the next key press. A foreground `run` stops when its terminal closes.
 - Editor: moves, swaps, pastes, removals and undo are all-or-nothing and are rolled back after a crash or error; undo and clipboard copies are independent files; undo refuses to overwrite a key changed by another tool. Startup decodes icons in one batch (about 175 ms to 30 ms). Emoji widths, incomplete escape sequences, pastes containing an end marker and legacy mouse reports are handled.
+- Internal: the action grammar, key file names, the migration report format and image conversion options each have one shared definition used by the controller, editor and importer. A controller that fails to start no longer leaves live plugins running.
 - `doctor` distinguishes a controller that exited from one that is running; a failed `daemon reload` is logged as a failure.
 
 ## 0.1.0 (2026-12-07)

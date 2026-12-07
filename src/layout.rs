@@ -78,6 +78,11 @@ pub fn read_id(dir: &Path, name: &str) -> Option<String> {
     Some(id.trim().to_ascii_lowercase())
 }
 
+// Log text that doctor reads back. The controller logs LOG_STARTED at every start, so
+// doctor looks only at the current run; deck-key logs LOG_KEYS_REFUSED.
+pub const LOG_STARTED: &str = "Waiting for MK.2";
+pub const LOG_KEYS_REFUSED: &str = "not allowed to send keys";
+
 pub const MUSIC_TOGGLE: [&str; 3] = [
     "/usr/bin/osascript",
     "-e",

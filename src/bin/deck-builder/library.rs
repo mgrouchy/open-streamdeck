@@ -1,5 +1,6 @@
 use open_streamdeck::layout::{
-    KEYS, MARKER, REPORT, child_layout, family_root, in_elgato_profile, slot_file,
+    Binding, KEYS, MARKER, REPORT, arguments, child_layout, family_root, in_elgato_profile,
+    slot_file,
 };
 use std::{
     fs, io,
@@ -15,22 +16,41 @@ pub fn check_location(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn is_page(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(child_layout)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Profile,
+    Page,
+    Folder,
+}
+
+// "page-02" is page 2 and "folder-01" folder 1: the kind, and the number without
+// leading zeros.
+fn child(name: &str) -> Option<(Kind, &str)> {
+    if !child_layout(name) {
+        return None;
+    }
+    let (kind, n) = name.split_once('-')?;
+    let kind = match kind {
+        "page" => Kind::Page,
+        "folder" => Kind::Folder,
+        _ => return None,
+    };
+    let n = n.trim_start_matches('0');
+    Some((kind, if n.is_empty() { "0" } else { n }))
+}
+
+fn label(kind: Kind, n: &str) -> String {
+    let kind = if kind == Kind::Folder {
+        "Folder"
+    } else {
+        "Page"
+    };
+    format!("{kind} {n}")
 }
 
 // "page-02" reads as "Page 2" and "folder-01" as "Folder 1".
 pub fn child_label(name: &str) -> Option<String> {
-    let (kind, n) = name.split_once('-')?;
-    let kind = match kind {
-        "page" => "Page",
-        "folder" => "Folder",
-        _ => return None,
-    };
-    let n = n.trim_start_matches('0');
-    child_layout(name).then(|| format!("{kind} {}", if n.is_empty() { "0" } else { n }))
+    child(name).map(|(kind, n)| label(kind, n))
 }
 
 // A layout path relative to the library, with generated child names spelled out.
@@ -57,7 +77,8 @@ fn child_dirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-// Bit n - 1 is set when key n has an action or image file.
+// Bit n - 1 is set when key n has an action or image file. Kept Elgato settings alone do
+// not count: this is the key count the library shows for a layout.
 fn slots(dir: &Path) -> u16 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -89,8 +110,10 @@ fn folder_keys(dir: &Path) -> Vec<(usize, String)> {
     (1..=KEYS)
         .filter_map(|n| {
             let text = fs::read_to_string(slot_file(dir, n, "action")).ok()?;
-            let target = text.strip_prefix("deck:folder\n")?.trim_end();
-            Some((n, target.to_owned()))
+            match Binding::parse(&arguments(&text).ok()?)? {
+                Binding::Folder(target) => Some((n, target.to_owned())),
+                _ => None,
+            }
         })
         .collect()
 }
@@ -98,6 +121,7 @@ fn folder_keys(dir: &Path) -> Vec<(usize, String)> {
 pub struct Entry {
     pub path: PathBuf,
     pub label: String,
+    pub kind: Kind,
     pub parent: Option<usize>,
     pub keys: usize,
     pub imported: bool,
@@ -106,8 +130,9 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn new(path: PathBuf, label: String, parent: Option<usize>) -> Self {
+    fn new(path: PathBuf, label: String, kind: Kind, parent: Option<usize>) -> Self {
         Self {
+            kind,
             keys: slots(&path).count_ones() as usize,
             imported: path.join(REPORT).is_file(),
             path,
@@ -117,7 +142,7 @@ impl Entry {
         }
     }
     pub fn folder(&self) -> bool {
-        self.parent.is_some() && self.label.starts_with("Folder")
+        self.kind == Kind::Folder
     }
 }
 
@@ -165,23 +190,22 @@ impl Library {
         for p in profiles {
             let parent = result.len();
             let name = p.file_name().unwrap_or_default().to_string_lossy().into();
-            let profile = Entry::new(p, name, None);
+            let profile = Entry::new(p, name, Kind::Profile, None);
             let imported = profile.imported;
             result.push(profile);
             if !imported {
                 continue;
             }
-            let mut children = child_dirs(&result[parent].path)?;
-            children.retain(|p| is_page(p));
-            children.sort_by_cached_key(|p| {
-                let name = p.file_name().unwrap_or_default().to_string_lossy();
-                let (kind, n) = name.split_once('-').unwrap_or_default();
-                let n = n.trim_start_matches('0').to_owned();
-                (kind == "folder", n.len(), n)
-            });
-            for child in children {
-                let label = title(Path::new(child.file_name().unwrap_or_default()));
-                result.push(Entry::new(child, label, Some(parent)));
+            let mut children: Vec<_> = child_dirs(&result[parent].path)?
+                .into_iter()
+                .filter_map(|path| {
+                    let (kind, n) = child(path.file_name()?.to_str()?)?;
+                    Some((kind, n.to_owned(), path))
+                })
+                .collect();
+            children.sort_by_cached_key(|(kind, n, _)| (*kind, n.len(), n.clone()));
+            for (kind, n, path) in children {
+                result.push(Entry::new(path, label(kind, &n), kind, Some(parent)));
             }
             for i in parent..result.len() {
                 for (n, target) in folder_keys(&result[i].path) {

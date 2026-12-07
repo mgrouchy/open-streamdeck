@@ -1,4 +1,5 @@
 use super::{
+    graphics,
     terminal::{self, Event, Terminal},
     theme::{
         CANVAS, FG, FOCUS, MINT, PANEL, ROSE, at, button_at, button_row, cells, clipped, field, row,
@@ -100,15 +101,16 @@ impl Draft {
 
 const CONTROLS: &[(char, &str)] = &[('s', "Save ^S"), ('c', "Cancel Esc")];
 // Six terminal rows below the deck; the selected key stays visible during edits.
-// `validate` runs on submit and may also save: an error keeps the form open, text intact.
-pub fn input(
+// `submit` turns the lines into the result, or an error that keeps the form open with
+// its text intact. None when cancelled.
+pub fn input<T>(
     t: &mut Terminal,
     title: &str,
     initial: Vec<String>,
     multi: bool,
     background: impl Fn() -> io::Result<()>,
-    mut validate: impl FnMut(&[String]) -> io::Result<()>,
-) -> io::Result<Option<Vec<String>>> {
+    mut submit: impl FnMut(&[String]) -> io::Result<T>,
+) -> io::Result<Option<T>> {
     let mut draft = Draft::new(initial);
     let mut error = String::new();
     loop {
@@ -144,7 +146,7 @@ pub fn input(
             );
         }
         let controls = top + 1 + count;
-        button_row(&mut frame, controls, w, CONTROLS);
+        button_row(&mut frame, controls, w, CONTROLS, Some('s'));
         row(
             &mut frame,
             controls + 1,
@@ -192,6 +194,10 @@ pub fn input(
                 return Ok(None);
             }
             Event::Resize => background()?,
+            Event::Redraw => {
+                graphics::forget();
+                background()?
+            }
             // The release of a click, or motion with a button held, changes nothing.
             Event::Release(..) | Event::Drag(..) => (),
             Event::Paste(text) => {
@@ -200,10 +206,10 @@ pub fn input(
             }
             Event::Save | Event::Enter if event == Event::Save || !multi => {
                 let values: Vec<String> = draft.lines.iter().map(|s| s.iter().collect()).collect();
-                match validate(&values) {
-                    Ok(()) => {
+                match submit(&values) {
+                    Ok(done) => {
                         terminal::output("\x1b[?25l")?;
-                        return Ok(Some(values));
+                        return Ok(Some(done));
                     }
                     Err(e) => error = e.to_string(),
                 }

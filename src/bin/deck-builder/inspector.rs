@@ -1,4 +1,4 @@
-use super::{describe, model::Key, screen::short, theme::*};
+use super::{describe, model::Key, theme::*};
 use open_streamdeck::layout::COLS;
 
 pub fn state(key: &Key) -> (&'static str, &'static str) {
@@ -54,7 +54,7 @@ pub fn draw(f: &mut String, x: usize, w: usize, top: usize, bottom: usize, key: 
             MUTED,
         ),
         (String::new(), FG),
-        (short(&key.caption(), w), TITLE),
+        (short(&describe::caption(key), w), TITLE),
         (format!("● {state}"), color),
         (String::new(), FG),
     ];
@@ -139,17 +139,18 @@ mod tests {
 
     #[test]
     fn panel_puts_plain_words_before_raw_arguments_and_fits_its_rows() {
-        let mut key = Key::default();
-        key.args = [
+        let args = [
             "deck:audio",
             "output",
             "USB:Speaker",
             "USB Speaker",
             "adjust",
             "4",
-        ]
-        .map(String::from)
-        .to_vec();
+        ];
+        let key = Key {
+            args: args.map(String::from).to_vec(),
+            ..Key::default()
+        };
         let rows: Vec<_> = body(&key, 13, 30, false).into_iter().map(|r| r.0).collect();
         let raw = rows.iter().position(|r| r == "RAW ACTION").unwrap();
         assert_eq!(

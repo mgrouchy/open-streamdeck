@@ -1,4 +1,4 @@
-use super::Manifest;
+use super::{Manifest, Mapping};
 
 // The Keynote plugin's own Action.scpt commands, one literal script line per argument.
 fn keynote(id: &str) -> Option<String> {
@@ -34,35 +34,30 @@ fn keynote(id: &str) -> Option<String> {
 }
 
 // Soundboard: play the saved file once at the saved volume. Fades and stop modes are dropped.
-fn sound(page: &Manifest, key: &str) -> Option<String> {
-    let path = page.field(&format!("{key}.Settings.path"), "string")?;
+fn sound(page: &Manifest, key: &str) -> Option<Mapping> {
+    let path = page.setting(key, "path", "string")?;
     let volume: u8 = page
-        .field(&format!("{key}.Settings.volume"), "integer")?
+        .setting(key, "volume", "integer")?
         .parse()
         .ok()
         .filter(|v| *v <= 100)?;
     if !path.starts_with('/') || path.chars().any(char::is_control) {
         return None;
     }
-    Some(format!(
+    let definition = format!(
         "/usr/bin/afplay\n-v\n{}.{:02}\n{path}\n",
         volume / 100,
         volume % 100
-    ))
+    );
+    Some(Mapping::launching(definition, &path))
 }
 
-pub(super) const LAUNCHERS: [&str; 3] = [
-    "com.elgato.streamdeck.system.open",
-    "com.elgato.streamdeck.system.website",
-    "com.elgato.streamdeck.soundboard.playaudio",
-];
-
-pub(super) fn definition(page: &Manifest, key: &str, id: &str) -> Option<String> {
+pub(super) fn mapping(page: &Manifest, key: &str, id: &str) -> Option<Mapping> {
     if id == "com.elgato.streamdeck.soundboard.playaudio" {
         return sound(page, key);
     }
     if let Some(script) = keynote(id) {
-        return Some(script);
+        return Some(Mapping::plain(script));
     }
     if !matches!(
         id,
@@ -70,28 +65,30 @@ pub(super) fn definition(page: &Manifest, key: &str, id: &str) -> Option<String>
     ) {
         return None;
     }
-    let settings = format!("{key}.Settings");
-    let keys = page.field(&settings, "dictionary")?;
+    let keys = page.field(&format!("{key}.Settings"), "dictionary")?;
     let mut keys: Vec<_> = keys.split('\n').collect();
     keys.sort_unstable();
-    let field = |name, kind| page.field(&format!("{settings}.{name}"), kind);
-    let path = field("path", "string")?;
+    let setting = |name, kind| page.setting(key, name, kind);
+    let path = setting("path", "string")?;
     match (id, keys.as_slice()) {
         ("com.elgato.streamdeck.system.open", ["path"]) => {
             let path = open_path(&path)?;
-            Some(format!("/usr/bin/open\n{path}\n"))
+            Some(Mapping::launching(format!("/usr/bin/open\n{path}\n"), path))
         }
         (
             "com.elgato.streamdeck.system.website",
             ["openInBrowser", "path"] | ["browser", "openInBrowser", "path"],
         ) => {
-            if field("openInBrowser", "bool")? != "true"
-                || (keys[0] == "browser" && !field("browser", "string")?.is_empty())
+            if setting("openInBrowser", "bool")? != "true"
+                || (keys[0] == "browser" && !setting("browser", "string")?.is_empty())
                 || !website(&path)
             {
                 return None;
             }
-            Some(format!("/usr/bin/open\n-u\n{path}\n"))
+            Some(Mapping::launching(
+                format!("/usr/bin/open\n-u\n{path}\n"),
+                &path,
+            ))
         }
         _ => None,
     }
@@ -151,6 +148,14 @@ mod tests {
     use open_streamdeck::testing::TempDir;
     use std::{fs, io::Write as _};
 
+    fn definition(page: &Manifest, key: &str, id: &str) -> Option<String> {
+        mapping(page, key, id).map(|m| m.definition)
+    }
+
+    fn launches(page: &Manifest, key: &str, id: &str) -> Option<String> {
+        mapping(page, key, id)?.launches
+    }
+
     fn fixture(name: &str, json: &str) -> (TempDir, Manifest) {
         let dir = TempDir::new(&format!("builtins-{name}"));
         let path = dir.join("manifest.json");
@@ -175,6 +180,10 @@ mod tests {
             definition(&page, "sound", id).unwrap(),
             "/usr/bin/afplay\n-v\n0.50\n/tmp/dun dun.mp3\n"
         );
+        assert_eq!(
+            launches(&page, "sound", id).as_deref(),
+            Some("/tmp/dun dun.mp3")
+        );
         assert!(definition(&page, "loud", id).unwrap().contains("\n1.00\n"));
         assert_eq!(definition(&page, "relative", id), None);
         for action in ["play", "next", "prev", "first", "last"] {
@@ -187,6 +196,7 @@ mod tests {
                     .all(|pair| pair[0] == "-e" && pair.len() == 2)
             );
         }
+        assert_eq!(launches(&page, "sound", "com.elgato.keynote.next"), None);
         assert_eq!(definition(&page, "sound", "com.elgato.keynote.quit"), None);
         let kept = page.file.with_extension("source.json");
         page.keep_source("plugin", &kept);
@@ -225,6 +235,7 @@ mod tests {
                 open_streamdeck::layout::arguments(&text).unwrap(),
                 ["/usr/bin/open", path]
             );
+            assert_eq!(launches(&page, key, id).as_deref(), Some(path));
         }
         for key in ["relative", "command", "multiline", "extra", "type"] {
             assert_eq!(definition(&page, key, id), None, "{key}");
@@ -266,6 +277,7 @@ mod tests {
                 open_streamdeck::layout::arguments(&text).unwrap(),
                 ["/usr/bin/open", "-u", url]
             );
+            assert_eq!(launches(&page, key, id).as_deref(), Some(url));
         }
         for key in [
             "bare",

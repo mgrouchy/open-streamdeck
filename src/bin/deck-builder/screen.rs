@@ -1,10 +1,9 @@
 use super::{
     describe,
     geometry::Geometry,
-    graphics, help, inspector, keycap,
+    graphics::{self, draw_image},
+    help, inspector, keycap,
     model::Key,
-    preview::Preview,
-    shortcut,
     terminal::{self, Event, Terminal},
     theme::*,
 };
@@ -15,24 +14,76 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const PASTE: char = '\x16';
-const EDIT: &[(char, &str)] = &[
-    ('a', "a Command"),
-    ('o', "o App"),
-    ('r', "r Shortcut"),
-    ('i', "i Icon"),
-    ('d', "d Remove"),
-    ('u', "u Undo"),
-    ('c', "c Copy"),
-    (PASTE, "^V Paste"),
+// Editor commands that leave the keybed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Command,
+    App,
+    Shortcut,
+    Icon,
+    Remove,
+    Undo,
+    Copy,
+    Paste,
+    Profiles,
+    Start,
+    Quit,
+}
+
+impl Action {
+    pub fn from_key(c: char) -> Option<Self> {
+        Some(match c {
+            'a' => Self::Command,
+            'o' => Self::App,
+            'r' => Self::Shortcut,
+            'i' => Self::Icon,
+            'd' => Self::Remove,
+            'u' => Self::Undo,
+            'c' => Self::Copy,
+            'p' => Self::Profiles,
+            's' => Self::Start,
+            'q' => Self::Quit,
+            _ => return None,
+        })
+    }
+}
+
+// What a toolbar button or its key does: an action, or something the keybed does itself.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Do(Action),
+    Zoom,
+    Help,
+}
+
+impl Tool {
+    fn from_key(c: char) -> Option<Self> {
+        match c {
+            'v' => Some(Self::Zoom),
+            '?' => Some(Self::Help),
+            c => Action::from_key(c).map(Self::Do),
+        }
+    }
+}
+
+const EDIT: &[(Tool, &str)] = &[
+    (Tool::Do(Action::Command), "a Command"),
+    (Tool::Do(Action::App), "o App"),
+    (Tool::Do(Action::Shortcut), "r Shortcut"),
+    (Tool::Do(Action::Icon), "i Icon"),
+    (Tool::Do(Action::Remove), "d Remove"),
+    (Tool::Do(Action::Undo), "u Undo"),
+    (Tool::Do(Action::Copy), "c Copy"),
+    (Tool::Do(Action::Paste), "^V Paste"),
 ];
-const DECK: &[(char, &str)] = &[
-    ('p', "p Profiles"),
-    ('v', "v Zoom"),
-    ('?', "? Help"),
-    ('q', "q Quit"),
-    ('s', "s Start deck"),
+const DECK: &[(Tool, &str)] = &[
+    (Tool::Do(Action::Profiles), "p Profiles"),
+    (Tool::Zoom, "v Zoom"),
+    (Tool::Help, "? Help"),
+    (Tool::Do(Action::Quit), "q Quit"),
+    (Tool::Do(Action::Start), "s Start deck"),
 ];
+const START: Option<Tool> = Some(Tool::Do(Action::Start));
 const HINTS: &[(&str, &str)] = &[
     ("↑ ↓ ← →", "Select"),
     ("↵", "Edit"),
@@ -45,37 +96,53 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 // Keycaps are rendered at this multiple of the 72 pixel panel; terminals scale them down.
 const DETAIL: usize = 3;
 
-pub fn frame() -> String {
-    let mut f = String::new();
-    graphics::clear(&mut f);
-    write!(f, "{CANVAS}{FG}\x1b[2J").unwrap();
-    f
+// The footer's message, coloured by what happened.
+pub enum Status {
+    Info(String),
+    Blocked(String),
+    Failed(String),
 }
-pub fn short(s: &str, w: usize) -> String {
-    if text_width(s) > w && w > 1 {
-        format!("{}…", clipped(s, w - 1))
-    } else {
-        clipped(s, w)
+
+impl Default for Status {
+    fn default() -> Self {
+        Self::Info(String::new())
+    }
+}
+
+impl Status {
+    fn text(&self) -> &str {
+        match self {
+            Self::Info(s) | Self::Blocked(s) | Self::Failed(s) => s,
+        }
+    }
+    fn color(&self) -> &'static str {
+        match self {
+            Self::Info(_) => MUTED,
+            Self::Blocked(_) => AMBER,
+            Self::Failed(_) => ROSE,
+        }
     }
 }
 
 pub enum Command {
-    Key(char),
+    Do(Action),
     Move(usize, usize),
 }
 
-// A key being moved. A mouse carry starts at every press and becomes visible
-// once the pointer leaves the key; a keyboard carry follows the selection.
+// A key being moved.
 #[derive(Clone, Copy, PartialEq)]
-struct Carry {
-    from: usize,
-    over: Option<usize>,
-    mouse: bool,
+enum Carry {
+    // Starts at every press and becomes visible once the pointer leaves the key.
+    Mouse { from: usize, over: Option<usize> },
+    // Follows the selection.
+    Keyboard { from: usize },
 }
-impl Carry {
-    fn active(&self) -> bool {
-        !self.mouse || self.over.is_some_and(|o| o != self.from)
-    }
+
+// What a mouse event amounts to.
+enum Pointed {
+    Command(Command),
+    Toolbar(Tool),
+    None,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -94,58 +161,38 @@ pub struct Grid {
     carry: Option<Carry>,
     last_click: Option<(usize, Instant)>,
 }
-pub fn draw_image(f: &mut String, img: &Preview, n: usize, x: usize, y: usize, side: usize) {
-    if graphics::enabled() {
-        at(f, y, x);
-        graphics::place(f, img, n, side, side / 2)
-    } else {
-        for dy in (0..side).step_by(2) {
-            at(f, y + dy / 2, x);
-            for dx in 0..side {
-                let [r, g, b] = img.sample(dx, dy, side);
-                let [r2, g2, b2] = img.sample(dx, dy + 1, side);
-                write!(f, "\x1b[38;2;{r};{g};{b};48;2;{r2};{g2};{b2}m▀").unwrap()
-            }
-        }
-    }
-}
 // The caption under a key, shortened to fit before it is truncated.
 fn label_text(key: &Key, i: usize, width: usize) -> String {
     if key.args.is_empty() && key.icon.is_none() && !key.invalid() && !key.needs_replacement() {
         return format!("{:02}", i + 1);
     }
-    let name = key.caption();
+    let (name, shorter) = describe::names(key);
     if text_width(&name) <= width {
         return name;
     }
-    let shorter = match name.as_str() {
-        "Previous track" => "Previous",
-        "Next track" => "Next",
-        "Output audio" => "Output",
-        "Input audio" => "Input",
-        "Play / pause" => "Play",
-        "Deck sleep" => "Sleep",
-        "Mute input" => "Mute in",
-        "Mute output" => "Mute out",
-        "Switch profile" => "Profile",
-        _ => match key.args.as_slice() {
-            [cmd, plugin, ..] if cmd == "deck:plugin" || cmd == "deck:live" => plugin,
-            args => shortcut::name(args).unwrap_or(&name),
-        },
-    };
-    short(shorter, width)
+    short(&shorter, width)
 }
 impl Grid {
     pub fn invalidate(&mut self) {
         self.painted = false
     }
+    // The carried key and the key a drop would land on, once the carry is visible.
+    fn moving(&self) -> Option<(usize, Option<usize>)> {
+        match self.carry? {
+            Carry::Keyboard { from } => Some((from, Some(self.selected).filter(|&o| o != from))),
+            Carry::Mouse { from, over } => {
+                let to = over.filter(|&o| o != from)?;
+                Some((from, Some(to)))
+            }
+        }
+    }
     fn style(&self, i: usize) -> Style {
-        match self.carry {
-            Some(c) if c.active() && c.from == i => Style::Source,
-            Some(c) if c.active() && c.over == Some(i) => Style::Target,
-            Some(c) if c.active() => Style::Plain,
-            _ if self.selected == i => Style::Selected,
-            _ => Style::Plain,
+        match self.moving() {
+            Some((from, _)) if from == i => Style::Source,
+            Some((_, to)) if to == Some(i) => Style::Target,
+            Some(_) => Style::Plain,
+            None if self.selected == i => Style::Selected,
+            None => Style::Plain,
         }
     }
     fn label(&self, f: &mut String, g: &Geometry, key: &Key, i: usize) {
@@ -228,16 +275,14 @@ impl Grid {
         }
     }
     // What a drop would do, while a key is being carried.
-    fn carry_note(&self, keys: &[Key], c: Carry) -> String {
+    fn carry_note(&self, keys: &[Key], from: usize, to: Option<usize>) -> String {
         let name = |i: usize| label_text(&keys[i], i, 24);
-        let moving = format!("Moving key {:02} ({})", c.from + 1, name(c.from));
-        let (drop, cancel) = if c.mouse {
-            ("release", "")
-        } else {
-            ("↵", "  ·  Esc cancels")
+        let moving = format!("Moving key {:02} ({})", from + 1, name(from));
+        let (drop, cancel) = match self.carry {
+            Some(Carry::Mouse { .. }) => ("release", ""),
+            _ => ("↵", "  ·  Esc cancels"),
         };
-        let what = match c.over.filter(|&o| o != c.from) {
-            None if c.mouse => "drag onto another key; occupied keys swap".into(),
+        let what = match to {
             None => "arrows choose a key".into(),
             Some(o) if keys[o].args.is_empty() && keys[o].icon.is_none() => {
                 format!("{drop} to move it to key {:02}", o + 1)
@@ -246,22 +291,15 @@ impl Grid {
         };
         format!("{moving}  ·  {what}{cancel}")
     }
-    fn detail_line(&self, f: &mut String, g: &Geometry, keys: &[Key], status: &str) {
+    fn detail_line(&self, f: &mut String, g: &Geometry, keys: &[Key], status: &Status) {
         let r = g
             .dock
             .saturating_sub(if one_bar(g.w) { 2 } else { 3 })
             .max(1);
-        let (note, color) = if let Some(c) = self.carry.filter(Carry::active) {
-            (self.carry_note(keys, c), LILAC)
-        } else if !status.is_empty() {
-            let color = if status.starts_with("Start blocked") {
-                AMBER
-            } else if status.starts_with("Cannot") {
-                ROSE
-            } else {
-                MUTED
-            };
-            (status.to_owned(), color)
+        let (note, color) = if let Some((from, to)) = self.moving() {
+            (self.carry_note(keys, from, to), LILAC)
+        } else if !status.text().is_empty() {
+            (status.text().to_owned(), status.color())
         } else if g.aside.is_some() {
             (hints(HINTS), MUTED)
         } else {
@@ -272,18 +310,18 @@ impl Grid {
         };
         field(f, r, 3, g.w.saturating_sub(5), &note, CANVAS, color);
     }
-    fn footer(&self, f: &mut String, g: &Geometry, keys: &[Key], status: &str) {
+    fn footer(&self, f: &mut String, g: &Geometry, keys: &[Key], status: &Status) {
         at(f, g.bottom + 1, 1);
         write!(f, "{CANVAS}\x1b[J").unwrap();
         self.detail_line(f, g, keys, status);
         if one_bar(g.w) {
-            button_row(f, g.dock, g.w, &dock_items())
+            button_row(f, g.dock, g.w, &dock_items(), START)
         } else {
-            button_row(f, g.dock.saturating_sub(1).max(1), g.w, EDIT);
-            button_row(f, g.dock, g.w, DECK)
+            button_row(f, g.dock.saturating_sub(1).max(1), g.w, EDIT, START);
+            button_row(f, g.dock, g.w, DECK, START)
         }
     }
-    pub fn draw(&self, keys: &[Key], title: &str, status: &str) -> io::Result<()> {
+    pub fn draw(&self, keys: &[Key], title: &str, status: &Status) -> io::Result<()> {
         let g = Geometry::new(self.zoom);
         let mut f = frame();
         header(&mut f, g.w, "Workspace");
@@ -328,7 +366,7 @@ impl Grid {
         self.footer(&mut f, &g, keys, status);
         terminal::output(&f)
     }
-    fn toolbar(&self, g: &Geometry, x: usize, y: usize) -> Option<char> {
+    fn toolbar(&self, g: &Geometry, x: usize, y: usize) -> Option<Tool> {
         let both = dock_items();
         let items = if y == g.dock && one_bar(g.w) {
             &both[..]
@@ -344,53 +382,57 @@ impl Grid {
                 && g.bottom >= g.top + 11
                 && y == g.bottom - 2
                 && g.aside.is_some_and(|a| x >= a && x < g.w - 2))
-            .then_some('a')
+            .then_some(Tool::Do(Action::Command))
         })
     }
-    // Mouse presses, drags and releases. Returns a command once one is complete.
-    fn pointer(&mut self, g: &Geometry, event: &mut Event, now: Instant) -> Option<Command> {
+    // Mouse presses, drags and releases: a command once one is complete, or the toolbar
+    // button clicked.
+    fn pointer(&mut self, g: &Geometry, event: &Event, now: Instant) -> Pointed {
         match *event {
             Event::Click(x, y) => {
                 let Some(i) = g.hit(x, y).filter(|_| !self.zoom) else {
                     self.carry = None;
-                    if let Some(c) = self.toolbar(g, x, y) {
-                        *event = Event::Char(c)
-                    }
-                    return None;
+                    return self
+                        .toolbar(g, x, y)
+                        .map_or(Pointed::None, Pointed::Toolbar);
                 };
-                if let Some(c) = self.carry.take().filter(|c| !c.mouse) {
-                    return (i != c.from).then_some(Command::Move(c.from, i));
+                if let Some(Carry::Keyboard { from }) = self.carry.take() {
+                    return if i != from {
+                        Pointed::Command(Command::Move(from, i))
+                    } else {
+                        Pointed::None
+                    };
                 }
                 let double = self
                     .last_click
                     .is_some_and(|(j, at)| j == i && now.duration_since(at) < DOUBLE_CLICK);
                 self.last_click = (!double).then_some((i, now));
                 if double {
-                    return Some(Command::Key('a'));
+                    return Pointed::Command(Command::Do(Action::Command));
                 }
                 self.selected = i;
-                self.carry = Some(Carry {
+                self.carry = Some(Carry::Mouse {
                     from: i,
                     over: None,
-                    mouse: true,
                 });
             }
             Event::Drag(x, y) => {
-                if let Some(c) = self.carry.as_mut().filter(|c| c.mouse) {
-                    c.over = g.hit(x, y)
+                if let Some(Carry::Mouse { over, .. }) = &mut self.carry {
+                    *over = g.hit(x, y)
                 }
             }
             Event::Release(x, y) => {
-                if let Some(c) = self.carry.take_if(|c| c.mouse)
-                    && let Some(to) = g.hit(x, y).filter(|&to| to != c.from)
+                if let Some(Carry::Mouse { from, .. }) =
+                    self.carry.take_if(|c| matches!(c, Carry::Mouse { .. }))
+                    && let Some(to) = g.hit(x, y).filter(|&to| to != from)
                 {
                     self.last_click = None;
-                    return Some(Command::Move(c.from, to));
+                    return Pointed::Command(Command::Move(from, to));
                 }
             }
             _ => (),
         }
-        None
+        Pointed::None
     }
     fn step(&mut self, event: &Event) -> bool {
         let s = self.selected;
@@ -403,12 +445,94 @@ impl Grid {
         };
         true
     }
+    fn help(&mut self, t: &mut Terminal, keys: &[Key], title: &str) -> io::Result<()> {
+        let groups = [("KEYBOARD", help::GRID_KEYS), ("MOUSE", help::GRID_MOUSE)];
+        help::show(t, "Workspace", &groups)?;
+        self.draw(keys, title, &Status::default())
+    }
+    fn repaint(&mut self, g: &mut Geometry, (keys, title): (&[Key], &str)) -> io::Result<()> {
+        self.draw(keys, title, &Status::default())?;
+        *g = Geometry::new(self.zoom);
+        Ok(())
+    }
+    fn tool(
+        &mut self,
+        t: &mut Terminal,
+        g: &mut Geometry,
+        (keys, title): (&[Key], &str),
+        tool: Tool,
+    ) -> io::Result<Option<Command>> {
+        match tool {
+            Tool::Do(action) => return Ok(Some(Command::Do(action))),
+            Tool::Zoom => {
+                self.zoom = !self.zoom;
+                self.repaint(g, (keys, title))?
+            }
+            Tool::Help => self.help(t, keys, title)?,
+        }
+        Ok(None)
+    }
+    // Keys while a key is carried by keyboard: arrows choose where, Enter or m drops it.
+    fn carrying(
+        &mut self,
+        t: &mut Terminal,
+        view: (&[Key], &str),
+        from: usize,
+        event: Event,
+    ) -> io::Result<Option<Command>> {
+        if self.step(&event) {
+            return Ok(None);
+        }
+        match event {
+            Event::Char('?') => self.help(t, view.0, view.1)?,
+            Event::Esc => {
+                self.selected = from;
+                self.carry = None
+            }
+            Event::Enter | Event::Char('m') => {
+                self.carry = None;
+                if self.selected != from {
+                    return Ok(Some(Command::Move(from, self.selected)));
+                }
+            }
+            Event::Interrupt => return Ok(Some(Command::Do(Action::Quit))),
+            _ => (),
+        }
+        Ok(None)
+    }
+    fn idle(
+        &mut self,
+        t: &mut Terminal,
+        g: &mut Geometry,
+        view: (&[Key], &str),
+        event: Event,
+    ) -> io::Result<Option<Command>> {
+        if self.step(&event) {
+            return Ok(None);
+        }
+        Ok(match event {
+            Event::Char('m') if !self.zoom && g.fits() => {
+                self.carry = Some(Carry::Keyboard {
+                    from: self.selected,
+                });
+                None
+            }
+            Event::Char(c) => match Tool::from_key(c) {
+                Some(tool) => self.tool(t, g, view, tool)?,
+                None => None,
+            },
+            Event::Ctrl('v') => Some(Command::Do(Action::Paste)),
+            Event::Enter => Some(Command::Do(Action::Command)),
+            Event::Interrupt => Some(Command::Do(Action::Quit)),
+            _ => None,
+        })
+    }
     pub fn browse(
         &mut self,
         t: &mut Terminal,
         keys: &[Key],
         title: &str,
-        status: &str,
+        status: &Status,
     ) -> io::Result<Command> {
         let mut g = Geometry::new(self.zoom);
         if !self.painted || !g.fits() {
@@ -420,64 +544,33 @@ impl Grid {
             self.footer(&mut f, &g, keys, status);
             terminal::output(&f)?
         }
+        let view = (keys, title);
         loop {
             let old = self.selected;
             let styles: [Style; KEYS] = std::array::from_fn(|i| self.style(i));
             let carried = self.carry;
-            let mut event = t.event()?;
-            if let Some(command) = self.pointer(&g, &mut event, Instant::now()) {
+            let event = t.event()?;
+            let command = match self.pointer(&g, &event, Instant::now()) {
+                Pointed::Command(command) => Some(command),
+                Pointed::Toolbar(tool) => self.tool(t, &mut g, view, tool)?,
+                Pointed::None if matches!(event, Event::Resize | Event::Redraw) => {
+                    // Ctrl-L also resends the bitmaps, in case the terminal lost them.
+                    if event == Event::Redraw {
+                        graphics::forget()
+                    }
+                    self.repaint(&mut g, view)?;
+                    None
+                }
+                Pointed::None => match self.carry {
+                    Some(Carry::Keyboard { from }) => self.carrying(t, view, from, event)?,
+                    _ => self.idle(t, &mut g, view, event)?,
+                },
+            };
+            if let Some(command) = command {
                 return Ok(command);
             }
-            let keyboard = self.carry.filter(|c| !c.mouse);
-            match event {
-                _ if self.step(&event) => {
-                    if let Some(c) = self.carry.as_mut().filter(|c| !c.mouse) {
-                        c.over = Some(self.selected)
-                    }
-                }
-                Event::Resize | Event::Char('v')
-                    if keyboard.is_none() || event == Event::Resize =>
-                {
-                    if event == Event::Char('v') {
-                        self.zoom = !self.zoom
-                    }
-                    self.draw(keys, title, status)?;
-                    g = Geometry::new(self.zoom)
-                }
-                Event::Char('?') => {
-                    let groups = [("KEYBOARD", help::GRID_KEYS), ("MOUSE", help::GRID_MOUSE)];
-                    help::show(t, "Workspace", &groups)?;
-                    self.draw(keys, title, "")?
-                }
-                Event::Esc if keyboard.is_some() => {
-                    self.selected = keyboard.map_or(old, |c| c.from);
-                    self.carry = None
-                }
-                Event::Enter | Event::Char('m') if keyboard.is_some() => {
-                    self.carry = None;
-                    let from = keyboard.map_or(old, |c| c.from);
-                    if self.selected != from {
-                        return Ok(Command::Move(from, self.selected));
-                    }
-                }
-                Event::Char('m') if !self.zoom && g.fits() => {
-                    self.carry = Some(Carry {
-                        from: self.selected,
-                        over: Some(self.selected),
-                        mouse: false,
-                    })
-                }
-                Event::Interrupt => return Ok(Command::Key('q')),
-                _ if keyboard.is_some() => (),
-                Event::Char(c @ ('a' | 'o' | 'r' | 'i' | 'd' | 'p' | 's' | 'q' | 'u' | 'c')) => {
-                    return Ok(Command::Key(c));
-                }
-                Event::Char(PASTE) | Event::Ctrl('v') => return Ok(Command::Key(PASTE)),
-                Event::Enter => return Ok(Command::Key('a')),
-                _ => (),
-            }
             if self.zoom && old != self.selected {
-                self.draw(keys, title, "")?
+                self.draw(keys, title, &Status::default())?
             } else if g.fits() && (old != self.selected || carried != self.carry) {
                 let mut f = String::new();
                 for (i, style) in styles.into_iter().enumerate() {
@@ -488,13 +581,13 @@ impl Grid {
                 if old != self.selected {
                     self.inspector(&mut f, &g, keys)
                 }
-                self.detail_line(&mut f, &g, keys, "");
+                self.detail_line(&mut f, &g, keys, &Status::default());
                 terminal::output(&f)?
             }
         }
     }
 }
-fn dock_items() -> Vec<(char, &'static str)> {
+fn dock_items() -> Vec<(Tool, &'static str)> {
     [EDIT, DECK].concat()
 }
 fn one_bar(w: usize) -> bool {
@@ -506,8 +599,10 @@ mod tests {
     use super::*;
 
     fn click(grid: &mut Grid, g: &Geometry, event: Event, at: Instant) -> Option<Command> {
-        let mut event = event;
-        grid.pointer(g, &mut event, at)
+        match grid.pointer(g, &event, at) {
+            Pointed::Command(command) => Some(command),
+            _ => None,
+        }
     }
 
     #[test]
@@ -538,7 +633,7 @@ mod tests {
         let quick = later + Duration::from_millis(200);
         assert!(matches!(
             click(&mut grid, &g, Event::Click(bx, by), quick),
-            Some(Command::Key('a'))
+            Some(Command::Do(Action::Command))
         ));
         // A third click starts over instead of editing again.
         assert!(click(&mut grid, &g, Event::Click(bx, by), quick).is_none());
@@ -546,8 +641,10 @@ mod tests {
 
     #[test]
     fn labels_shorten_known_names_before_truncating() {
-        let mut key = Key::default();
-        key.args = vec!["deck:blank".into()];
+        let mut key = Key {
+            args: vec!["deck:blank".into()],
+            ..Key::default()
+        };
         assert_eq!(label_text(&key, 0, 15), "Deck sleep");
         assert_eq!(label_text(&key, 0, 9), "Sleep");
         key.args = vec!["deck:live".into(), "clock".into()];

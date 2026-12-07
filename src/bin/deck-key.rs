@@ -1,4 +1,4 @@
-use open_streamdeck::layout::key_chord;
+use open_streamdeck::layout::{LOG_KEYS_REFUSED, key_chord};
 use std::{env, ffi::c_void, process::ExitCode, ptr};
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -29,7 +29,7 @@ fn main() -> ExitCode {
             // Ask once; macOS names the responsible app (the controller or its terminal).
             CGRequestPostEventAccess();
             eprintln!(
-                "deck-key: not allowed to send keys. Allow the controller in System Settings > Privacy & Security > Accessibility, then restart it."
+                "deck-key: {LOG_KEYS_REFUSED}. Allow the controller in System Settings > Privacy & Security > Accessibility, then restart it."
             );
             return ExitCode::FAILURE;
         }

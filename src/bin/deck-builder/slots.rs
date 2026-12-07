@@ -1,4 +1,4 @@
-use super::model::{Scratch, sync_dir};
+use super::scratch::{Scratch, sync_dir};
 use open_streamdeck::layout::{KEYS, PARTS, slot_file, slot_name};
 use std::{
     fs::{self, File},
@@ -10,9 +10,16 @@ use std::{
 
 // While a scratch directory holds a journal under this name, a change to the keys it
 // lists is in progress, and recovery puts every one of them back as the journal holds it.
-const PENDING: &str = "pending";
+pub const PENDING: &str = "pending";
 // The journal's keys, so that recovery also removes parts a key did not have.
-const LIST: &str = "keys";
+pub const LIST: &str = "keys";
+// A journal being written, before it becomes the pending one.
+const DRAFT: &str = "draft";
+// A key file being put back, before it replaces the live one.
+const RESTORING: &str = "restoring";
+// Where a pending journal goes once its change is rolled back or undone.
+const ROLLED_BACK: &str = "rolled-back";
+const UNDONE: &str = "undone";
 
 fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
@@ -115,7 +122,7 @@ fn digests(dir: &Path, slots: &[usize]) -> io::Result<Vec<Option<u64>>> {
 
 // Copies the keys' files into a journal and makes it the pending one.
 fn begin(dir: &Path, root: &Path, slots: &[usize]) -> io::Result<PathBuf> {
-    let draft = root.join("draft");
+    let draft = root.join(DRAFT);
     clear(&draft)?;
     let written = (|| {
         fs::create_dir(&draft)?;
@@ -159,7 +166,7 @@ fn retire(pending: &Path, to: &Path) -> io::Result<()> {
 // already match are left alone, so rolling back a change that wrote nothing writes nothing.
 fn restore(dir: &Path, journal: &Path) -> io::Result<()> {
     let list = fs::read_to_string(journal.join(LIST))?;
-    let temp = journal.with_file_name("restoring");
+    let temp = journal.with_file_name(RESTORING);
     for line in list.lines() {
         let n = line.parse().map_err(io::Error::other)?;
         check(n)?;
@@ -190,11 +197,11 @@ fn transact<T>(
     keep: &Path,
     change: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
-    if !recover(dir, root) {
-        return Err(io::Error::other(
-            "an earlier change could not be put back yet; nothing changed",
-        ));
-    }
+    recover(dir, root).map_err(|e| {
+        io::Error::other(format!(
+            "an earlier change could not be put back yet ({e}); nothing changed"
+        ))
+    })?;
     let pending = begin(dir, root, slots)?;
     let result = sync_dir(root).and_then(|()| change()).and_then(|done| {
         sync_dir(dir)?;
@@ -202,7 +209,7 @@ fn transact<T>(
         Ok(done)
     });
     result.map_err(|e| {
-        match restore(dir, &pending).and_then(|()| retire(&pending, &root.join("rolled-back"))) {
+        match roll_back(dir, root) {
             Ok(()) => io::Error::new(e.kind(), format!("{e}; nothing changed")),
             Err(r) => io::Error::other(format!(
                 "{e}; putting the keys back failed too ({r}); the editor retries before the next change, on exit and when the layout is next opened"
@@ -211,14 +218,19 @@ fn transact<T>(
     })
 }
 
-// Rolls back a change left in progress in `scratch`. True when nothing there is still needed.
-pub fn recover(dir: &Path, scratch: &Path) -> bool {
-    let pending = scratch.join(PENDING);
-    match fs::symlink_metadata(&pending) {
-        Err(e) => e.kind() == io::ErrorKind::NotFound,
-        Ok(_) => restore(dir, &pending)
-            .and_then(|()| retire(&pending, &scratch.join("rolled-back")))
-            .is_ok(),
+// Puts back the keys of the change pending in `root` and retires its journal.
+fn roll_back(dir: &Path, root: &Path) -> io::Result<()> {
+    let pending = root.join(PENDING);
+    restore(dir, &pending)?;
+    retire(&pending, &root.join(ROLLED_BACK))
+}
+
+// Rolls back a change left in progress in `root`, if there is one.
+pub fn recover(dir: &Path, root: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(root.join(PENDING)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => roll_back(dir, root),
     }
 }
 
@@ -330,7 +342,7 @@ impl History {
                 step.done
             )));
         }
-        let undone = root.join("undone");
+        let undone = root.join(UNDONE);
         transact(dir, &root, &step.slots, &undone, || {
             restore(dir, &step.path)
         })?;
@@ -338,6 +350,19 @@ impl History {
         let step = self.steps.pop().unwrap();
         let _ = fs::remove_dir_all(&step.path);
         Ok(Some((step.done, step.slots)))
+    }
+}
+
+impl Drop for History {
+    // A change left in progress is rolled back before the journals are removed, so no key
+    // is lost; if that fails they stay for the next load to retry.
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take()
+            && let Some(dir) = root.0.parent()
+            && recover(dir, &root.0).is_err()
+        {
+            std::mem::forget(root);
+        }
     }
 }
 
@@ -387,7 +412,10 @@ impl Clipboard {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::model, *};
+    use super::{
+        super::{model, scratch},
+        *,
+    };
     use std::{
         os::unix::fs::{MetadataExt, PermissionsExt},
         panic::{AssertUnwindSafe, catch_unwind},
@@ -436,7 +464,7 @@ mod tests {
         let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let dead = child.id();
         child.wait().unwrap();
-        fs::rename(&root, dir.join(format!(".deck-builder-{dead}-0"))).unwrap();
+        fs::rename(&root, dir.join(format!("{}{dead}-0", scratch::PREFIX))).unwrap();
         model::load(dir).unwrap();
         assert_eq!(leftovers(dir), 0);
     }
@@ -541,7 +569,7 @@ mod tests {
         let step = history.steps[0].path.clone();
         let root = history.root.as_ref().unwrap().0.clone();
         let stopped = catch_unwind(AssertUnwindSafe(|| {
-            transact::<()>(dir, &root, &[4, 9], &root.join("undone"), || {
+            transact::<()>(dir, &root, &[4, 9], &root.join(UNDONE), || {
                 // Key 04 is back; 09 still holds 04's files.
                 for ext in PARTS {
                     let _ = fs::remove_file(slot_file(dir, 4, ext));
@@ -777,7 +805,7 @@ mod tests {
         assert!(Clipboard::copy(dir, 10, "broken".into()).is_err());
         history
             .record(dir, &[10], || {
-                model::remove(dir, 10, "icon").map(|()| "removed".into())
+                model::remove(dir, 10, model::Part::Icon).map(|()| "removed".into())
             })
             .unwrap();
         for _ in 0..4 {

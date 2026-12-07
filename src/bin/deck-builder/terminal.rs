@@ -36,6 +36,8 @@ pub enum Event {
     Drag(usize, usize),
     Release(usize, usize),
     Resize,
+    // Ctrl-L: repaint from scratch, including what the terminal may have lost.
+    Redraw,
     Other,
 }
 
@@ -236,40 +238,22 @@ impl Terminal {
             if self.stopped {
                 return Err(io::Error::other("stopped by signal"));
             }
-            // Pasted data can itself contain the end marker. A terminal writes a paste all
-            // at once, so input that follows the marker before ESC_WAIT of quiet is the rest
-            // of the paste: text, never keystrokes.
-            if let Some(text) = &mut self.paste {
-                let whole = match std::str::from_utf8(&self.pending) {
-                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                    _ => self.pending.len(),
-                };
-                text.push_str(&unbracket(&self.pending[..whole]));
-                self.pending.drain(..whole);
+            if self.paste.is_some() {
+                self.absorb_paste()
             } else if let Some((event, used)) = parse(&self.pending) {
                 self.pending.drain(..used);
-                if let Event::Paste(text) = event {
-                    self.paste = Some(text);
-                    continue;
+                match event {
+                    Event::Paste(text) => self.paste = Some(text),
+                    event => return Ok(event),
                 }
-                // Only Ctrl-L parses as Resize. It repaints from scratch, so bitmaps
-                // the terminal lost are sent again.
-                if event == Event::Resize {
-                    super::graphics::forget()
-                }
-                return Ok(event);
+                continue;
             }
             // An incomplete sequence other than a paste's start is given up after ESC_WAIT,
             // so Option-[ and the like never swallow the next key.
             let incomplete = !self.pending.is_empty() && !self.pending.starts_with(PASTE_START);
             let timeout = (self.paste.is_some() || incomplete).then_some(&ESC_WAIT);
             let Some(ev) = self.wait(timeout)? else {
-                if let Some(text) = self.paste.take() {
-                    return Ok(Event::Paste(text));
-                }
-                let lone_esc = self.pending == [27];
-                self.pending.clear();
-                return Ok(if lone_esc { Event::Esc } else { Event::Other });
+                return Ok(self.timed_out());
             };
             if ev.filter == EVFILT_SIGNAL {
                 if ev.ident == SIGWINCH as u64 {
@@ -285,6 +269,29 @@ impl Terminal {
             }
             self.pending.extend_from_slice(&buf[..n]);
         }
+    }
+    // Pasted data can itself contain the end marker. A terminal writes a paste all at once,
+    // so input that follows the marker before ESC_WAIT of quiet is the rest of the paste:
+    // text, never keystrokes. A partial UTF-8 char waits for its remaining bytes.
+    fn absorb_paste(&mut self) {
+        let Some(text) = &mut self.paste else {
+            return;
+        };
+        let whole = match std::str::from_utf8(&self.pending) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => self.pending.len(),
+        };
+        text.push_str(&unbracket(&self.pending[..whole]));
+        self.pending.drain(..whole);
+    }
+    // Input paused: a held paste is complete, and an incomplete sequence is given up.
+    fn timed_out(&mut self) -> Event {
+        if let Some(text) = self.paste.take() {
+            return Event::Paste(text);
+        }
+        let lone_esc = self.pending == [27];
+        self.pending.clear();
+        if lone_esc { Event::Esc } else { Event::Other }
     }
 }
 impl Drop for Terminal {
@@ -341,8 +348,7 @@ fn parse(buf: &[u8]) -> Option<(Event, usize)> {
         b'\r' | b'\n' => (Event::Enter, 1),
         127 | 8 => (Event::Backspace, 1),
         3 | 4 => (Event::Interrupt, 1),
-        // Ctrl-L redraws, as a resize does.
-        12 => (Event::Resize, 1),
+        12 => (Event::Redraw, 1),
         19 => (Event::Save, 1),
         21 => (Event::ClearLine, 1),
         1..=26 => (Event::Ctrl(char::from(b'a' + b - 1)), 1),
@@ -462,7 +468,7 @@ mod tests {
         assert_eq!(parse(b"\x1b"), None);
         assert_eq!(parse(b"\x1b\x1b[A"), Some((Event::Esc, 1)));
         assert_eq!(parse(b"\x1bq"), Some((Event::Other, 2)));
-        assert_eq!(parse(b"\x0c"), Some((Event::Resize, 1)));
+        assert_eq!(parse(b"\x0c"), Some((Event::Redraw, 1)));
     }
 
     #[test]

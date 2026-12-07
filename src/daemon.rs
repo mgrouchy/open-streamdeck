@@ -1,4 +1,5 @@
 use crate::profile;
+use open_streamdeck::layout::{LOG_KEYS_REFUSED, LOG_STARTED, plugin_dir, plugin_name};
 use std::{
     env, fs,
     io::{self, Write},
@@ -138,10 +139,14 @@ fn disable_login(home: &Path) -> io::Result<()> {
     }
 }
 
+fn log_path(home: &Path) -> PathBuf {
+    home.join("Library/Logs/open-streamdeck/controller.log")
+}
+
 // launchd appends forever. Start over when a new controller inherits a large log.
 pub fn trim_log() {
     use std::os::{fd::AsFd, unix::fs::MetadataExt};
-    let Ok(log) = home().map(|h| h.join("Library/Logs/open-streamdeck/controller.log")) else {
+    let Ok(log) = home().map(|h| log_path(&h)) else {
         return;
     };
     if let (Ok(log), Ok(fd)) = (fs::metadata(log), io::stderr().as_fd().try_clone_to_owned()) {
@@ -156,46 +161,65 @@ pub fn trim_log() {
     }
 }
 
-// A read-only report for first-run problems. Nothing here opens the deck or changes state.
-pub fn doctor(profile: Option<&Path>) -> Result<(), String> {
-    let mut problems = 0;
-    let mut say = |ok: bool, text: String| {
-        problems += usize::from(!ok);
-        println!("{} {text}", if ok { "ok  " } else { "FIX " });
-    };
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Ok,
+    Fix,
+    Info,
+}
+
+impl Level {
+    fn of(ok: bool) -> Self {
+        if ok { Self::Ok } else { Self::Fix }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Ok => "ok  ",
+            Self::Fix => "FIX ",
+            Self::Info => "   ",
+        }
+    }
+}
+
+type Finding = (Level, String);
+
+fn probe_decks() -> Finding {
     let decks = crate::hid::present();
-    say(
-        decks > 0,
+    (
+        Level::of(decks > 0),
         format!("{decks} Stream Deck MK.2 (0fd9:0080) attached"),
-    );
-    let quiet = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .output()
-            .is_ok_and(|out| out.status.success())
-    };
-    let elgato = quiet("/usr/bin/pgrep", &["-x", "Stream Deck"]);
-    say(
-        !elgato,
-        if elgato {
+    )
+}
+
+fn probe_elgato() -> Finding {
+    let running = Command::new("/usr/bin/pgrep")
+        .args(["-x", "Stream Deck"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    (
+        Level::of(!running),
+        if running {
             "Elgato's Stream Deck app is running; quit it from its menu-bar icon".into()
         } else {
             "Elgato's Stream Deck app is not running".into()
         },
-    );
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
-    for helper in ["deck-builder", "import-profile", "deck-audio", "deck-key"] {
-        let found = exe.with_file_name(helper).is_file();
-        say(
-            found,
-            format!(
-                "{helper} {} beside {}",
-                if found { "installed" } else { "missing" },
-                exe.display()
-            ),
-        );
-    }
-    let home = home()?;
+    )
+}
+
+fn probe_helper(exe: &Path, helper: &str) -> Finding {
+    let found = exe.with_file_name(helper).is_file();
+    (
+        Level::of(found),
+        format!(
+            "{helper} {} beside {}",
+            if found { "installed" } else { "missing" },
+            exe.display()
+        ),
+    )
+}
+
+fn probe_job() -> Result<Finding, String> {
     // launchctl print succeeds for any loaded job, including one that has exited.
     let job = Command::new("/bin/launchctl")
         .args(["print", &format!("{}/{LABEL}", gui_domain()?)])
@@ -203,65 +227,96 @@ pub fn doctor(profile: Option<&Path>) -> Result<(), String> {
         .ok()
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).contains("state = running"));
-    match job {
-        Some(false) => say(
-            false,
+    Ok(match job {
+        Some(false) => (
+            Level::Fix,
             "background controller was started but has exited; the reason is at the end of the log"
                 .into(),
         ),
-        _ => println!(
-            "    background controller {}",
-            if job.is_some() {
-                "running"
-            } else {
-                "not started"
-            }
-        ),
-    }
-    println!(
-        "    start at login {}",
-        if login_path(&home).is_file() {
-            "enabled"
-        } else {
-            "disabled"
-        }
-    );
-    let log = home.join("Library/Logs/open-streamdeck/controller.log");
+        Some(true) => (Level::Info, "background controller running".into()),
+        None => (Level::Info, "background controller not started".into()),
+    })
+}
+
+fn probe_login(home: &Path) -> Finding {
+    let state = if login_path(home).is_file() {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    (Level::Info, format!("start at login {state}"))
+}
+
+fn probe_permissions(home: &Path) -> Finding {
+    let log = log_path(home);
     let recent = fs::read_to_string(&log).unwrap_or_default();
     // Only the current controller run counts; older refusals may already be fixed.
     let denied = recent
         .lines()
         .rev()
-        .take_while(|line| !line.starts_with("Waiting for MK.2"))
-        .any(|line| line.contains("not allowed to send key"));
-    say(
-        !denied,
+        .take_while(|line| !line.starts_with(LOG_STARTED))
+        .any(|line| line.contains(LOG_KEYS_REFUSED));
+    (
+        Level::of(!denied),
         if denied {
             "hotkey keys were refused: allow open-streamdeck under Privacy & Security > Accessibility, then restart the controller".into()
         } else {
             format!("no permission refusals in {}", log.display())
         },
-    );
-    let plugins = open_streamdeck::layout::plugin_dir("x")
+    )
+}
+
+fn probe_plugins() -> Finding {
+    let plugins = plugin_dir("x")
         .and_then(|dir| fs::read_dir(dir.parent()?).ok())
         .map(|entries| {
             entries
                 .flatten()
                 .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|name| open_streamdeck::layout::plugin_name(name))
+                .filter(|name| plugin_name(name))
                 .collect::<Vec<_>>()
                 .join(", ")
         })
         .unwrap_or_default();
-    println!(
-        "    plugins installed: {}",
-        if plugins.is_empty() { "none" } else { &plugins }
-    );
+    (
+        Level::Info,
+        format!(
+            "plugins installed: {}",
+            if plugins.is_empty() { "none" } else { &plugins }
+        ),
+    )
+}
+
+fn probe_profile(dir: &Path) -> Finding {
+    match profile::check(dir) {
+        Ok(pages) => (
+            Level::Ok,
+            format!("profile valid, {pages} page(s) reachable"),
+        ),
+        Err(e) => (Level::Fix, e),
+    }
+}
+
+// A read-only report for first-run problems. Nothing here opens the deck or changes state.
+pub fn doctor(profile: Option<&Path>) -> Result<(), String> {
+    let mut problems = 0;
+    let mut say = |(level, text): Finding| {
+        problems += usize::from(level == Level::Fix);
+        println!("{} {text}", level.tag());
+    };
+    say(probe_decks());
+    say(probe_elgato());
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    for helper in ["deck-builder", "import-profile", "deck-audio", "deck-key"] {
+        say(probe_helper(&exe, helper));
+    }
+    let home = home()?;
+    say(probe_job()?);
+    say(probe_login(&home));
+    say(probe_permissions(&home));
+    say(probe_plugins());
     if let Some(dir) = profile {
-        match profile::check(dir) {
-            Ok(pages) => say(true, format!("profile valid, {pages} page(s) reachable")),
-            Err(e) => say(false, e),
-        }
+        say(probe_profile(dir));
     }
     if problems == 0 {
         Ok(())
@@ -296,13 +351,13 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<(), String> {
             profile::check(&dir)?;
             let exe = env::current_exe().map_err(|e| e.to_string())?;
             let home = home()?;
-            let logs = home.join("Library/Logs/open-streamdeck");
+            let log = log_path(&home);
+            let logs = log.parent().unwrap();
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(&logs)
+                .create(logs)
                 .map_err(|e| format!("{}: {e}", logs.display()))?;
-            let log = logs.join("controller.log");
             fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -371,6 +426,24 @@ mod tests {
         assert!(enable_login(&home, &plist).is_err());
         assert!(disable_login(&home).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "user plist");
+    }
+
+    #[test]
+    fn doctor_reports_key_refusals_only_from_the_current_run() {
+        let home = open_streamdeck::testing::TempDir::new("deck-doctor-test");
+        let log = log_path(&home);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        // The lines the controller and deck-key write.
+        let started = format!("{LOG_STARTED}; Ctrl-C to stop\n");
+        let refused = format!("deck-key: {LOG_KEYS_REFUSED}. Allow the controller\n");
+        for (text, level) in [
+            (String::new(), Level::Ok),
+            (format!("{started}{refused}"), Level::Fix),
+            (format!("{refused}{started}"), Level::Ok),
+        ] {
+            fs::write(&log, text).unwrap();
+            assert!(probe_permissions(&home).0 == level);
+        }
     }
 
     #[test]

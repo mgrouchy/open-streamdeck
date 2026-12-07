@@ -1,4 +1,4 @@
-use super::preview::Rgb;
+use super::{graphics, preview::Rgb};
 use std::fmt::Write as _;
 
 pub const CANVAS: &str = "\x1b[48;2;21;21;27m";
@@ -27,6 +27,21 @@ pub const MINT: &str = "\x1b[38;2;108;229;198m";
 pub const AMBER: &str = "\x1b[38;2;245;195;116m";
 pub const ROSE: &str = "\x1b[38;2;252;146;156m";
 pub const FOCUS: &str = "\x1b[48;2;56;48;70m";
+
+pub fn frame() -> String {
+    let mut f = String::new();
+    graphics::clear(&mut f);
+    write!(f, "{CANVAS}{FG}\x1b[2J").unwrap();
+    f
+}
+// Clipped to `w` cells, with an ellipsis when anything is cut.
+pub fn short(s: &str, w: usize) -> String {
+    if text_width(s) > w && w > 1 {
+        format!("{}…", clipped(s, w - 1))
+    } else {
+        clipped(s, w)
+    }
+}
 
 pub fn at(out: &mut String, y: usize, x: usize) {
     write!(out, "\x1b[{y};{x}H").unwrap()
@@ -175,10 +190,10 @@ pub fn header(out: &mut String, w: usize, section: &str) {
 }
 
 // Same button extents for drawing and hit testing.
-fn controls<'a>(
-    items: &'a [(char, &'a str)],
+fn controls<'a, T: Copy>(
+    items: &'a [(T, &'a str)],
     w: usize,
-) -> impl Iterator<Item = (usize, usize, char, &'a str)> {
+) -> impl Iterator<Item = (usize, usize, T, &'a str)> {
     let mut x = 2;
     items
         .iter()
@@ -190,7 +205,7 @@ fn controls<'a>(
         })
         .take_while(move |(x, n, ..)| x + n <= w)
 }
-pub fn all_fit(items: &[(char, &str)], w: usize) -> bool {
+pub fn all_fit<T: Copy>(items: &[(T, &str)], w: usize) -> bool {
     controls(items, w).count() == items.len()
 }
 // One hint line format for every screen: "keys  action" pairs, five spaces apart.
@@ -198,15 +213,22 @@ pub fn hints(pairs: &[(&str, &str)]) -> String {
     let pairs: Vec<_> = pairs.iter().map(|(k, a)| format!("{k}  {a}")).collect();
     pairs.join("     ")
 }
-pub fn button_at(items: &[(char, &str)], w: usize, x: usize) -> Option<char> {
+pub fn button_at<T: Copy>(items: &[(T, &str)], w: usize, x: usize) -> Option<T> {
     controls(items, w)
         .find(|(start, n, ..)| (*start..start + n).contains(&x))
         .map(|c| c.2)
 }
-pub fn button_row(out: &mut String, y: usize, w: usize, items: &[(char, &str)]) {
+// `accent` marks the screen's main button.
+pub fn button_row<T: Copy + PartialEq>(
+    out: &mut String,
+    y: usize,
+    w: usize,
+    items: &[(T, &str)],
+    accent: Option<T>,
+) {
     row(out, y, w, "");
     for (x, n, key, label) in controls(items, w) {
-        let (bg, fg) = if key == 's' || key == 'n' {
+        let (bg, fg) = if Some(key) == accent {
             (ACCENT_BG, INK)
         } else {
             (PANEL, FG)
