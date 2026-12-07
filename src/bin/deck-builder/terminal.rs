@@ -62,6 +62,7 @@ const EV_ADD: u16 = 1;
 const SIGHUP: i32 = 1;
 const SIGTERM: i32 = 15;
 const SIGWINCH: i32 = 28;
+const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
 const ESRCH: i32 = 3;
 // _IOR('t', 104, struct winsize): rows, columns, pixel width, pixel height.
@@ -145,6 +146,8 @@ pub struct Terminal {
     queue: OwnedFd,
     input: File,
     pending: Vec<u8>,
+    // A paste whose end marker arrived, held until input pauses; see event.
+    paste: Option<String>,
     stopped: bool,
     dispositions: [usize; 2],
 }
@@ -162,12 +165,19 @@ impl Terminal {
             let _ = ORIGINAL.set(stty(&["-g"])?);
         }
         let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let mut t = Self::reading(input)?;
+        // kqueue still reports ignored signals, so stop requests arrive as events.
+        t.dispositions = STOP.map(|sig| unsafe { signal(sig, SIG_IGN) });
+        t.resume()?;
+        Ok(t)
+    }
+    fn reading(input: File) -> io::Result<Self> {
         let fd = unsafe { kqueue() };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let queue = unsafe { OwnedFd::from_raw_fd(fd) };
-        // Sleep until stdin or a signal; no idle redraw timer or signal handler.
+        // Sleep until input or a signal; no idle redraw timer or signal handler.
         let watch = |ident: u64, filter| Kevent {
             ident,
             filter,
@@ -184,17 +194,14 @@ impl Terminal {
         if unsafe { kevent64(fd, changes.as_ptr(), n, ptr::null_mut(), 0, 0, ptr::null()) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        // kqueue still reports ignored signals, so stop requests arrive as events.
-        let dispositions = STOP.map(|sig| unsafe { signal(sig, SIG_IGN) });
-        let mut t = Self {
+        Ok(Self {
             queue,
             input,
             pending: vec![],
+            paste: None,
             stopped: false,
-            dispositions,
-        };
-        t.resume()?;
-        Ok(t)
+            dispositions: [SIG_DFL; 2],
+        })
     }
     pub fn resume(&mut self) -> io::Result<()> {
         ACTIVE.store(true, Ordering::SeqCst);
@@ -229,8 +236,22 @@ impl Terminal {
             if self.stopped {
                 return Err(io::Error::other("stopped by signal"));
             }
-            if let Some((event, used)) = parse(&self.pending) {
+            // Pasted data can itself contain the end marker. A terminal writes a paste all
+            // at once, so input that follows the marker before ESC_WAIT of quiet is the rest
+            // of the paste: text, never keystrokes.
+            if let Some(text) = &mut self.paste {
+                let whole = match std::str::from_utf8(&self.pending) {
+                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                    _ => self.pending.len(),
+                };
+                text.push_str(&unbracket(&self.pending[..whole]));
+                self.pending.drain(..whole);
+            } else if let Some((event, used)) = parse(&self.pending) {
                 self.pending.drain(..used);
+                if let Event::Paste(text) = event {
+                    self.paste = Some(text);
+                    continue;
+                }
                 // Only Ctrl-L parses as Resize. It repaints from scratch, so bitmaps
                 // the terminal lost are sent again.
                 if event == Event::Resize {
@@ -238,10 +259,17 @@ impl Terminal {
                 }
                 return Ok(event);
             }
-            let lone_esc = self.pending == [27];
-            let Some(ev) = self.wait(lone_esc.then_some(&ESC_WAIT))? else {
+            // An incomplete sequence other than a paste's start is given up after ESC_WAIT,
+            // so Option-[ and the like never swallow the next key.
+            let incomplete = !self.pending.is_empty() && !self.pending.starts_with(PASTE_START);
+            let timeout = (self.paste.is_some() || incomplete).then_some(&ESC_WAIT);
+            let Some(ev) = self.wait(timeout)? else {
+                if let Some(text) = self.paste.take() {
+                    return Ok(Event::Paste(text));
+                }
+                let lone_esc = self.pending == [27];
                 self.pending.clear();
-                return Ok(Event::Esc);
+                return Ok(if lone_esc { Event::Esc } else { Event::Other });
             };
             if ev.filter == EVFILT_SIGNAL {
                 if ev.ident == SIGWINCH as u64 {
@@ -268,12 +296,26 @@ impl Drop for Terminal {
     }
 }
 
+// The rest of a paste after an end marker inside it, as text without paste markers.
+fn unbracket(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    [PASTE_START, PASTE_END]
+        .iter()
+        .fold(text.into_owned(), |text, marker| {
+            text.replace(std::str::from_utf8(marker).unwrap(), "")
+        })
+}
+
 // Returns the next event and bytes consumed, or None until more input arrives.
 fn parse(buf: &[u8]) -> Option<(Event, usize)> {
     let &b = buf.first()?;
     Some(match b {
         27 => match buf.get(1)? {
             b'[' => {
+                // An X10 mouse report: three raw bytes follow, whatever their values.
+                if buf.get(2) == Some(&b'M') {
+                    return buf.get(5).map(|_| (Event::Other, 6));
+                }
                 if let Some(body) = buf.strip_prefix(PASTE_START) {
                     let end = body.windows(PASTE_END.len()).position(|w| w == PASTE_END)?;
                     let text = String::from_utf8_lossy(&body[..end]).into_owned();
@@ -444,5 +486,64 @@ mod tests {
             [Event::Paste("run\rcafé".into()), Event::Enter]
         );
         assert_eq!(parse(b"\x1b[200~partial"), None);
+    }
+
+    #[test]
+    fn x10_mouse_reports_are_ignored_whole() {
+        // Press at column 1, row 81 ('q' is 32 + 81), then a real key.
+        assert_eq!(
+            feed(&[b"\x1b[M", b" !", b"q\x1b[M#qqx"]),
+            [Event::Other, Event::Other, Event::Char('x')]
+        );
+        assert_eq!(parse(b"\x1b[M q"), None);
+    }
+
+    fn piped() -> (Terminal, io::PipeWriter) {
+        let (reader, writer) = io::pipe().unwrap();
+        let reader = File::from(OwnedFd::from(reader));
+        (Terminal::reading(reader).unwrap(), writer)
+    }
+
+    #[test]
+    fn incomplete_sequences_time_out_without_swallowing_the_next_key() {
+        let (mut t, mut w) = piped();
+        for (typed, event) in [
+            (&b"\x1b"[..], Event::Esc),
+            (b"\x1b[", Event::Other),
+            (b"\x1bO", Event::Other),
+            (b"\x1b[1;5", Event::Other),
+            (b"\x1b[M ", Event::Other),
+            (b"\xe2\x82", Event::Other),
+        ] {
+            w.write_all(typed).unwrap();
+            assert_eq!(t.event().unwrap(), event, "{typed:?}");
+            w.write_all(b"q").unwrap();
+            assert_eq!(t.event().unwrap(), Event::Char('q'), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn input_soon_after_a_paste_end_is_pasted_text_not_keys() {
+        let (mut t, mut w) = piped();
+        // The pasted data holds an end marker, then keys that would run commands.
+        w.write_all(b"\x1b[200~abc\x1b[201~q\x1b[A\r\x1b[201~")
+            .unwrap();
+        assert_eq!(t.event().unwrap(), Event::Paste("abcq\x1b[A\r".into()));
+        let typing = std::thread::spawn(move || {
+            let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+            // A slow paste never times out before its end marker.
+            w.write_all(b"\x1b[200~par").unwrap();
+            pause(100);
+            w.write_all(b"t\x1b[201~i").unwrap();
+            pause(5);
+            w.write_all(b"al \xc3").unwrap();
+            pause(5);
+            w.write_all(b"\xa9").unwrap();
+            pause(150);
+            w.write_all(b"q").unwrap();
+        });
+        assert_eq!(t.event().unwrap(), Event::Paste("partial é".into()));
+        assert_eq!(t.event().unwrap(), Event::Char('q'));
+        typing.join().unwrap();
     }
 }

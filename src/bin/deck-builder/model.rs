@@ -11,6 +11,7 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
+    process::Command,
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
     time::SystemTime,
@@ -46,8 +47,8 @@ impl Scratch {
     }
 }
 
-// Slot files staged by an interrupted move go back to the layout first, so
-// removing a scratch directory never loses a key.
+// A change left in progress is rolled back first, so removing a scratch directory
+// never loses a key.
 fn discard(scratch: &Path) {
     if let Some(dir) = scratch.parent()
         && slots::recover(dir, scratch)
@@ -94,8 +95,37 @@ fn preview(panel: &Path) -> io::Result<Preview> {
     Preview::decode(&fs::read(bmp)?)
 }
 
-// Device, inode, modification time and length. Renames and hard links keep it,
-// so moving, swapping or undoing a key never reconverts its icon.
+// One sips run for many icons, which costs little more than one. sips names each output
+// after its input. The options are artwork::preview_bmp's; any file without a usable
+// output is converted again on its own, so one bad icon cannot fail the others.
+fn previews(panels: &[PathBuf]) -> Vec<io::Result<Preview>> {
+    if panels.is_empty() {
+        return vec![];
+    }
+    let batch = Scratch::new(&env::temp_dir()).and_then(|out| {
+        Command::new("/usr/bin/sips")
+            .args(["-Z", "72", "-r", "180", "-s", "format", "bmp"])
+            .args(["-p", "72", "72", "--padColor", "181818"])
+            .args(panels)
+            .arg("--out")
+            .arg(&out.0)
+            .output()?;
+        Ok(out)
+    });
+    panels
+        .iter()
+        .map(|panel| {
+            let converted = batch.as_ref().ok().and_then(|out| {
+                let bmp = out.0.join(panel.file_stem()?).with_extension("bmp");
+                Preview::decode(&fs::read(bmp).ok()?).ok()
+            });
+            converted.map_or_else(|| preview(panel), Ok)
+        })
+        .collect()
+}
+
+// Device, inode, modification time and length. Renames keep it, so moving or swapping
+// a key never reconverts its icon.
 type Stamp = (u64, u64, SystemTime, u64);
 
 thread_local! {
@@ -106,17 +136,6 @@ thread_local! {
 fn stamp(path: &Path) -> io::Result<Stamp> {
     let meta = fs::metadata(path)?;
     Ok((meta.dev(), meta.ino(), meta.modified()?, meta.len()))
-}
-
-// Stamped before converting, so a file changed mid-conversion is reconverted next time.
-fn cached_preview(panel: &Path) -> io::Result<Rc<Preview>> {
-    let stamp = stamp(panel)?;
-    if let Some(icon) = PREVIEWS.with_borrow(|p| p.get(&stamp).cloned()) {
-        return Ok(icon);
-    }
-    let icon = Rc::new(preview(panel)?);
-    PREVIEWS.with_borrow_mut(|p| p.insert(stamp, icon.clone()));
-    Ok(icon)
 }
 
 // A missing entry is empty; a dangling link or unreadable entry needs repair.
@@ -174,14 +193,15 @@ fn migration(dir: &Path) -> Vec<Option<String>> {
     unsupported
 }
 
-fn load_icon(path: &Path) -> io::Result<Option<Rc<Preview>>> {
+// Stamped before converting, so a file changed mid-conversion is reconverted next time.
+fn icon_stamp(path: &Path) -> io::Result<Option<Stamp>> {
     let Some(bytes) = read_entry(path)? else {
         return Ok(None);
     };
     if !valid_jpeg(&bytes) {
         return Err(io::Error::other("invalid panel JPEG"));
     }
-    cached_preview(path).map(Some)
+    stamp(path).map(Some)
 }
 
 pub fn load(dir: &Path) -> io::Result<Vec<Key>> {
@@ -192,6 +212,7 @@ pub fn load(dir: &Path) -> io::Result<Vec<Key>> {
 // Like load, but leaves a crashed editor's scratch directories in place.
 pub fn read(dir: &Path) -> io::Result<Vec<Key>> {
     let mut keys = Vec::with_capacity(KEYS);
+    let mut convert = vec![];
     for (index, unsupported) in migration(dir).into_iter().enumerate() {
         let n = index + 1;
         let mut key = Key {
@@ -201,12 +222,28 @@ pub fn read(dir: &Path) -> io::Result<Vec<Key>> {
         if let Err(e) = key.load_action(&dir.join(format!("{n:02}.action"))) {
             key.action_error = Some(e.to_string());
         }
-        match load_icon(&dir.join(format!("{n:02}.jpg"))) {
-            Ok(icon) => key.icon = icon,
+        let icon = dir.join(format!("{n:02}.jpg"));
+        match icon_stamp(&icon) {
+            Ok(None) => (),
+            Ok(Some(stamp)) => match PREVIEWS.with_borrow(|p| p.get(&stamp).cloned()) {
+                Some(cached) => key.icon = Some(cached),
+                None => convert.push((index, icon, stamp)),
+            },
             Err(e) => key.icon_error = Some(e.to_string()),
         }
         key.source = dir.join(format!("{n:02}.source.json")).is_file();
         keys.push(key);
+    }
+    let panels: Vec<_> = convert.iter().map(|(_, path, _)| path.clone()).collect();
+    for ((index, _, stamp), icon) in convert.into_iter().zip(previews(&panels)) {
+        match icon {
+            Ok(icon) => {
+                let icon = Rc::new(icon);
+                PREVIEWS.with_borrow_mut(|p| p.insert(stamp, icon.clone()));
+                keys[index].icon = Some(icon)
+            }
+            Err(e) => keys[index].icon_error = Some(e.to_string()),
+        }
     }
     Ok(keys)
 }
@@ -378,57 +415,86 @@ impl Key {
         }
     }
 
-    pub fn save_action(&mut self, dir: &Path, n: usize, args: Vec<String>) -> io::Result<()> {
-        let destination = slot_path(dir, n, "action")?;
-        let text = format!("{}\n", args.join("\n"));
-        if arguments(&text).map_err(io::Error::other)? != args {
-            return Err(io::Error::other("expected one literal argument per line"));
+    // This key as it reads once `args` is saved as its action.
+    pub fn with_action(&self, args: Vec<String>) -> Key {
+        Key {
+            args,
+            action_error: None,
+            icon: self.icon.clone(),
+            icon_error: self.icon_error.clone(),
+            unsupported: self.unsupported.clone(),
+            source: self.source,
         }
-        let scratch = Scratch::new(dir)?;
-        let temp = scratch.0.join("command");
-        fs::write(&temp, text)?;
-        publish(dir, &temp, &destination)?;
-        self.args = args;
-        self.action_error = None;
-        Ok(())
     }
+}
 
-    pub fn save_icon(&mut self, dir: &Path, n: usize, path: &Path) -> io::Result<()> {
-        let destination = slot_path(dir, n, "jpg")?;
-        let scratch = Scratch::new(dir)?;
-        let temp = scratch.0.join("icon.jpg");
-        artwork::panel_jpeg(path, &temp)?;
-        let icon = Rc::new(preview(&temp)?);
-        // Rename keeps the stamp; taking it from the private temp file avoids racing other writers.
-        let stamp = stamp(&temp)?;
-        publish(dir, &temp, &destination)?;
-        PREVIEWS.with_borrow_mut(|p| p.insert(stamp, icon.clone()));
-        self.icon = Some(icon);
-        self.icon_error = None;
-        Ok(())
+// The command editor's lines as they are saved: trailing empty lines are dropped, and
+// the rest must read back as the same arguments.
+pub fn command(lines: &[String]) -> io::Result<Vec<String>> {
+    let end = lines
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(0, |i| i + 1);
+    let args = lines[..end].to_vec();
+    if arguments(&format!("{}\n", args.join("\n"))).map_err(io::Error::other)? != args {
+        return Err(io::Error::other("expected one literal argument per line"));
     }
+    Ok(args)
+}
 
-    pub fn remove(&mut self, dir: &Path, n: usize, what: &str) -> io::Result<()> {
-        match what {
-            "action" => {
-                fs::remove_file(slot_path(dir, n, "action")?)?;
-                self.args.clear();
-                self.action_error = None;
-            }
-            "icon" => {
-                fs::remove_file(slot_path(dir, n, "jpg")?)?;
-                self.icon = None;
-                self.icon_error = None;
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "expected action or icon",
-                ));
-            }
+pub fn save_action(dir: &Path, n: usize, lines: &[String]) -> io::Result<()> {
+    let destination = slot_path(dir, n, "action")?;
+    let args = command(lines)?;
+    let scratch = Scratch::new(dir)?;
+    let temp = scratch.0.join("command");
+    fs::write(&temp, format!("{}\n", args.join("\n")))?;
+    publish(dir, &temp, &destination)
+}
+
+// A panel JPEG converted from an image, ready to save.
+pub struct Icon {
+    _scratch: Scratch,
+    temp: PathBuf,
+    preview: Rc<Preview>,
+    stamp: Stamp,
+}
+
+pub fn convert_icon(dir: &Path, image: &Path) -> io::Result<Icon> {
+    let scratch = Scratch::new(dir)?;
+    let temp = scratch.0.join("icon.jpg");
+    artwork::panel_jpeg(image, &temp)?;
+    let preview = Rc::new(preview(&temp)?);
+    // Rename keeps the stamp; taking it from the private temp file avoids racing other writers.
+    let stamp = stamp(&temp)?;
+    Ok(Icon {
+        _scratch: scratch,
+        temp,
+        preview,
+        stamp,
+    })
+}
+
+pub fn save_icon(dir: &Path, n: usize, icon: &Icon) -> io::Result<()> {
+    publish(dir, &icon.temp, &slot_path(dir, n, "jpg")?)?;
+    PREVIEWS.with_borrow_mut(|p| p.insert(icon.stamp, icon.preview.clone()));
+    Ok(())
+}
+
+pub fn remove(dir: &Path, n: usize, what: &str) -> io::Result<()> {
+    let extension = match what {
+        "action" => "action",
+        "icon" => "jpg",
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected action or icon",
+            ));
         }
-        Ok(())
-    }
+    };
+    fs::remove_file(slot_path(dir, n, extension)?).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => io::Error::new(e.kind(), format!("Key {n:02} has no {what}")),
+        _ => e,
+    })
 }
 
 #[cfg(test)]
@@ -449,17 +515,20 @@ mod tests {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
         let keys = load(dir);
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut keys = keys.unwrap();
+        let keys = keys.unwrap();
         assert_eq!(keys.len(), KEYS);
         assert_eq!(keys[0].args, ["relative", "literal arg", ""]);
         assert!(keys[0].icon.is_some() && keys[0].summary().contains("Invalid action"));
         assert!(keys[1].icon.is_none() && keys[1].summary().contains("Invalid icon"));
         assert_eq!(keys[1].args, ["/bin/echo", "hello"]);
         assert!(!keys[2].invalid());
-        keys[0].remove(dir, 1, "action").unwrap();
-        keys[1].remove(dir, 2, "icon").unwrap();
+        remove(dir, 1, "action").unwrap();
+        remove(dir, 2, "icon").unwrap();
+        let keys = load(dir).unwrap();
         assert!(!keys[0].invalid() && !keys[1].invalid());
         assert!(!dir.join("01.action").exists() && !dir.join("02.jpg").exists());
+        let missing = remove(dir, 2, "icon").unwrap_err().to_string();
+        assert_eq!(missing, "Key 02 has no icon");
     }
 
     #[test]
@@ -471,20 +540,21 @@ mod tests {
         let report = "Page 1 -> page-01\n01 [0,0] UNSUPPORTED (inactive): plugin.other | blank icon\n\nPage 2 -> .\n01 [0,0] UNSUPPORTED (inactive): plugin.current | static icon\n02 [1,0] mapped: mapped.action | blank icon\n";
         fs::write(dir.join(REPORT), report).unwrap();
         assert!(load(&page).unwrap()[0].summary().contains("plugin.other"));
-        let mut keys = load(dir).unwrap();
+        let keys = load(dir).unwrap();
         assert!(
             keys[0]
                 .summary()
                 .contains("Needs replacement: plugin.current")
         );
         assert_eq!(keys[1].summary(), "No action");
-        keys[0]
-            .save_action(dir, 1, vec!["/bin/true".into()])
-            .unwrap();
-        assert_eq!(keys[0].summary(), "/bin/true");
+        assert_eq!(
+            keys[0].with_action(vec!["/bin/true".into()]).summary(),
+            "/bin/true"
+        );
+        save_action(dir, 1, &["/bin/true".into()]).unwrap();
         assert_eq!(load(dir).unwrap()[0].summary(), "/bin/true");
-        keys[0].remove(dir, 1, "action").unwrap();
-        assert!(keys[0].summary().contains("plugin.current"));
+        remove(dir, 1, "action").unwrap();
+        assert!(load(dir).unwrap()[0].summary().contains("plugin.current"));
         assert_eq!(fs::read_to_string(dir.join(REPORT)).unwrap(), report);
     }
 
@@ -533,12 +603,21 @@ mod tests {
         let live = dir.join(format!("{SCRATCH}{}-0", std::process::id()));
         fs::create_dir(&stale).unwrap();
         fs::write(stale.join("command"), "partial").unwrap();
-        // A key staged by an interrupted move is put in place, not deleted.
-        fs::write(stale.join("01-02.action"), "/bin/true\n").unwrap();
+        // A change the editor left in progress is rolled back from its journal, not deleted.
+        let pending = stale.join("pending");
+        fs::create_dir(&pending).unwrap();
+        fs::write(pending.join("keys"), "01\n02\n").unwrap();
+        fs::write(pending.join("01.action"), "/bin/true\n").unwrap();
+        fs::write(dir.join("01.action"), "/bin/half-moved\n").unwrap();
+        fs::write(dir.join("02.action"), "/bin/half-moved\n").unwrap();
         fs::create_dir(&live).unwrap();
+        fs::create_dir(live.join("pending")).unwrap();
         let keys = load(dir).unwrap();
-        assert!(!stale.exists() && live.exists());
-        assert_eq!(keys[1].args, ["/bin/true"]);
+        assert!(!stale.exists() && live.join("pending").exists());
+        assert_eq!(
+            (&keys[0].args[..], &keys[1].args[..]),
+            (&["/bin/true".to_string()][..], &[][..])
+        );
     }
 
     #[test]
@@ -553,30 +632,61 @@ mod tests {
         fs::write(&source, JPEG).unwrap();
         fs::hard_link(&action, dir.join("old-action")).unwrap();
         fs::hard_link(&icon, dir.join("old-icon")).unwrap();
-        let mut key = load(dir).unwrap().pop().unwrap();
+        let key = |dir| load(dir).unwrap().pop().unwrap();
+        assert!(save_action(dir, 15, &["/broken\narg".into()]).is_err());
+        assert!(convert_icon(dir, &dir.join("missing")).is_err());
         assert!(
-            key.save_action(dir, 15, vec!["/broken\narg".into()])
-                .is_err()
+            key(dir).summary().contains("Invalid action")
+                && key(dir).summary().contains("Invalid icon")
         );
-        assert!(key.save_icon(dir, 15, &dir.join("missing")).is_err());
-        assert!(key.summary().contains("Invalid action") && key.summary().contains("Invalid icon"));
         assert_eq!(fs::read(&action).unwrap(), b"");
         assert_eq!(fs::read(&icon).unwrap(), b"broken");
-        key.save_action(
-            dir,
-            15,
-            vec!["/bin/echo".into(), "two words".into(), "".into()],
-        )
-        .unwrap();
-        assert!(key.invalid()); // The icon still needs repair.
-        key.save_icon(dir, 15, &source).unwrap();
-        assert!(!key.invalid() && key.icon.is_some());
-        assert_eq!(fs::read(&action).unwrap(), b"/bin/echo\ntwo words\n\n");
+        let lines = ["/bin/echo", "", "two words", "", ""].map(String::from);
+        save_action(dir, 15, &lines).unwrap();
+        assert!(key(dir).invalid()); // The icon still needs repair.
+        save_icon(dir, 15, &convert_icon(dir, &source).unwrap()).unwrap();
+        assert!(!key(dir).invalid() && key(dir).icon.is_some());
+        assert_eq!(fs::read(&action).unwrap(), b"/bin/echo\n\ntwo words\n");
         assert!(valid_jpeg(&fs::read(&icon).unwrap()));
         assert_eq!(fs::read(dir.join("old-action")).unwrap(), b"");
         assert_eq!(fs::read(dir.join("old-icon")).unwrap(), b"broken");
-        assert!(key.save_action(dir, 0, vec!["/bin/true".into()]).is_err());
-        assert!(key.save_icon(dir, 16, &source).is_err());
+        assert!(save_action(dir, 0, &["/bin/true".into()]).is_err());
+        let converted = convert_icon(dir, &source).unwrap();
+        assert!(save_icon(dir, 16, &converted).is_err());
+    }
+
+    // What the form accepts is exactly what is saved: trailing empty lines are dropped
+    // before validating, so a binding with one never passes the form and then fails.
+    #[test]
+    fn command_lines_are_validated_as_saved() {
+        let profile = Scratch::new(&env::temp_dir()).unwrap();
+        let dir = &profile.0;
+        let lines = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (typed, saved) in [
+            (&["deck:blank", ""][..], "deck:blank\n"),
+            (&["deck:page", "page-02", "", ""], "deck:page\npage-02\n"),
+            (&["/usr/bin/say", "hi", ""], "/usr/bin/say\nhi\n"),
+            (&["/bin/echo", "", "x"], "/bin/echo\n\nx\n"),
+        ] {
+            let args = command(&lines(typed)).unwrap();
+            assert_eq!(format!("{}\n", args.join("\n")), saved);
+            save_action(dir, 1, &lines(typed)).unwrap();
+            assert_eq!(fs::read_to_string(dir.join("01.action")).unwrap(), saved);
+            assert_eq!(load(dir).unwrap()[0].args, args);
+        }
+        for invalid in [
+            &["", ""][..],
+            &["relative"],
+            &["/bin/echo", "a\nb"],
+            &["deck:blank", "", "x"],
+        ] {
+            assert!(command(&lines(invalid)).is_err(), "{invalid:?}");
+            assert!(save_action(dir, 1, &lines(invalid)).is_err());
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("01.action")).unwrap(),
+            "/bin/echo\n\nx\n"
+        );
     }
 
     #[test]
@@ -594,9 +704,40 @@ mod tests {
         assert!(!Rc::ptr_eq(&converted, &changed));
         assert!(Rc::ptr_eq(&changed, &first(dir)));
         fs::write(dir.join("source.jpg"), JPEG).unwrap();
-        let mut key = load(dir).unwrap().swap_remove(0);
-        key.save_icon(dir, 1, &dir.join("source.jpg")).unwrap();
-        let saved = key.icon.unwrap();
-        assert!(!Rc::ptr_eq(&changed, &saved) && Rc::ptr_eq(&saved, &first(dir)));
+        let icon = convert_icon(dir, &dir.join("source.jpg")).unwrap();
+        save_icon(dir, 1, &icon).unwrap();
+        let saved = first(dir);
+        assert!(!Rc::ptr_eq(&changed, &saved) && Rc::ptr_eq(&saved, &icon.preview));
+    }
+
+    // One sips run converts a layout's icons; a bad one is reported on its own key.
+    #[test]
+    fn previews_convert_in_one_batch_and_fail_per_icon() {
+        let profile = Scratch::new(&env::temp_dir()).unwrap();
+        let dir = &profile.0;
+        let eoi = JPEG.len() - 2;
+        // Valid framing, but the scan data is gone: it passes the check, not the decoder.
+        let mut corrupt = JPEG[..JPEG.windows(2).position(|w| w == [0xff, 0xda]).unwrap()].to_vec();
+        corrupt.extend_from_slice(&JPEG[eoi..]);
+        assert!(valid_jpeg(&corrupt));
+        for n in [1, 2, 3, 4, 5, 6] {
+            fs::write(
+                dir.join(format!("{n:02}.jpg")),
+                if n == 3 { &corrupt[..] } else { JPEG },
+            )
+            .unwrap();
+        }
+        // Distinct files, so none of them is cached already.
+        let mut tweak = JPEG.to_vec();
+        tweak.insert(eoi, 0);
+        fs::write(dir.join("06.jpg"), &tweak).unwrap();
+        let keys = read(dir).unwrap();
+        for (i, key) in keys[..6].iter().enumerate() {
+            assert_eq!(key.icon.is_some(), i != 2, "{}", key.summary());
+            assert_eq!(key.invalid(), i == 2, "{}", key.summary());
+        }
+        let alone = preview(&dir.join("01.jpg")).unwrap();
+        let batched = keys[0].icon.as_ref().unwrap();
+        assert_eq!(alone.pixels(), batched.pixels());
     }
 }

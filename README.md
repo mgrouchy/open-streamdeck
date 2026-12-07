@@ -1,6 +1,6 @@
 # open-streamdeck
 
-A small Rust controller for the **15-key Elgato Stream Deck MK.2** on macOS. It replaces Elgato's app with a background process of about 370 KiB that sleeps until you press a key. No external crates, vendor SDK, GUI, or polling.
+A small Rust controller for the **15-key Elgato Stream Deck MK.2** on macOS. It replaces Elgato's app with a background process of about 380 KiB that sleeps until you press a key. No external crates, vendor SDK, GUI, or polling.
 
 This is an unofficial project. It is not affiliated with or endorsed by Elgato or Corsair; "Stream Deck" is their trademark.
 

@@ -11,6 +11,8 @@ use std::{collections::HashMap, io::Read, os::fd::AsRawFd, process::ChildStdout,
 struct Controller {
     profile: Option<Active>,
     devices: HashMap<Ref, Buttons>,
+    // An image write failed, so some deck shows old faces: repaint all at the next chance.
+    stale: bool,
 }
 
 fn display(device: Ref, profile: &Active, changed: u16) -> bool {
@@ -23,7 +25,10 @@ fn display(device: Ref, profile: &Active, changed: u16) -> bool {
                 IOHIDDeviceSetReport(device, 1, 2, report.as_ptr(), report.len() as isize)
             };
             if rc != 0 {
-                eprintln!("key {} image: HID {rc:#x}; reconnect the deck", i + 1);
+                eprintln!(
+                    "key {} image: HID {rc:#x}; retrying at the next key press",
+                    i + 1
+                );
                 return false;
             }
         }
@@ -33,11 +38,14 @@ fn display(device: Ref, profile: &Active, changed: u16) -> bool {
 
 impl Controller {
     fn repaint(&mut self, changed: u16) {
+        let changed = if self.stale { u16::MAX } else { changed };
         if changed != 0
             && let Some(p) = &self.profile
         {
-            self.devices
-                .retain(|device, _| display(*device, p, changed));
+            // A deck stays usable after a failed write; only unplugging removes it.
+            self.stale = self.devices.keys().fold(false, |stale, device| {
+                !display(*device, p, changed) || stale
+            });
         }
     }
 
@@ -193,7 +201,7 @@ extern "C" fn connected(context: Ref, result: i32, _: Ref, device: Ref) {
         .as_ref()
         .is_some_and(|p| !display(device, p, u16::MAX))
     {
-        return;
+        ctl.stale = true;
     }
     ctl.devices.insert(device, Buttons::default());
     eprintln!("Stream Deck MK.2 connected");
@@ -235,8 +243,10 @@ extern "C" fn input(
             None => eprintln!("pressed {:02}", i + 1),
         }
     });
-    if redraw && let Some(p) = &ctl.profile {
-        ctl.repaint(p.changed);
+    if (redraw || ctl.stale)
+        && let Some(p) = &ctl.profile
+    {
+        ctl.repaint(if redraw { p.changed } else { 0 });
     }
     ctl.attach();
 }
@@ -288,6 +298,7 @@ pub fn run(profile: Option<Active>) -> Result<(), String> {
     let mut ctl = Controller {
         profile,
         devices: HashMap::new(),
+        stale: false,
     };
     let context = (&raw mut ctl).cast();
     // Context outlives the manager. No callbacks are scheduled on other threads.
@@ -312,7 +323,10 @@ pub fn run(profile: Option<Active>) -> Result<(), String> {
                 None
             };
             if exclusive != 0 {
-                reload_on_hangup(context);
+                // In a terminal, a hangup means the window closed: stop and free the deck.
+                if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                    reload_on_hangup(context);
+                }
                 (*context.cast::<Controller>()).attach();
             }
             eprintln!("Waiting for MK.2; Ctrl-C to stop");

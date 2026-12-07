@@ -292,12 +292,12 @@ mod tests {
             said(&[
                 "deck:audio",
                 "output",
-                "AppleUSBAudioEngine:CalDigit,Inc.:CalDigit TS4 Audio - Rear:3111400:1",
-                "CalDigit TS4 Audio - Rear",
+                "USB:Speaker",
+                "USB Speaker",
                 "adjust",
                 "4"
             ]),
-            "Volume +4 on CalDigit TS4 Audio - Rear output."
+            "Volume +4 on USB Speaker output."
         );
         assert_eq!(
             said(&["deck:audio", "input", "uid", "USB Mic", "mute"]),

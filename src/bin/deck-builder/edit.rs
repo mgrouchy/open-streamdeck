@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Changes to one layout's keys during a session, each undoable.
+// Changes to one layout's keys during a session, each undoable while that layout is open.
 pub struct Session {
     pub dir: PathBuf,
     pub keys: Vec<Key>,
@@ -28,6 +28,10 @@ impl Session {
             keys,
             history: History::default(),
         }
+    }
+
+    pub fn has_history(&self) -> bool {
+        !self.history.is_empty()
     }
 
     // The editor's view always matches the files after a change.
@@ -54,17 +58,19 @@ impl Session {
                     grid.selected = slots[0] - 1;
                     Ok(Some(format!("Undone: {done}")))
                 }
-                Ok(None) => Ok(Some("Nothing to undo in this session".into())),
+                Ok(None) => Ok(Some("Nothing to undo in this layout".into())),
                 Err(e) => Err(io::Error::other(format!("Cannot undo: {e}"))),
             },
             'c' => {
                 let caption = self.keys[n - 1].caption();
-                Clipboard::copy(&dir, n, caption.clone()).map(|clip| {
-                    *copied = Some(clip);
-                    Some(format!(
-                        "Copied key {n:02} ({caption}). Select a key and press ^V to paste."
-                    ))
-                })
+                Clipboard::copy(&dir, n, caption.clone())
+                    .map(|clip| {
+                        *copied = Some(clip);
+                        Some(format!(
+                            "Copied key {n:02} ({caption}). Select a key and press ^V to paste."
+                        ))
+                    })
+                    .map_err(|e| io::Error::other(format!("Cannot copy: {e}")))
             }
             PASTE => match copied {
                 None => Ok(Some("Nothing copied yet. Press c on a key first.".into())),
@@ -72,14 +78,17 @@ impl Session {
                     let target = &self.keys[n - 1];
                     let replaced = (!target.args.is_empty() || target.icon.is_some())
                         .then(|| format!(", replacing {}. u undoes", target.caption()));
-                    self.history.record(&dir, &[n], || {
-                        clip.paste(&dir, n)?;
-                        Ok(Some(format!(
-                            "Pasted {} onto key {n:02}{}",
-                            clip.caption,
-                            replaced.unwrap_or_default()
-                        )))
-                    })
+                    self.history
+                        .record(&dir, &[n], || {
+                            clip.paste(&dir, n)?;
+                            Ok(format!(
+                                "Pasted {} onto key {n:02}{}",
+                                clip.caption,
+                                replaced.unwrap_or_default()
+                            ))
+                        })
+                        .map(Some)
+                        .map_err(|e| io::Error::other(format!("Cannot paste: {e}")))
                 }
             },
             _ => {
@@ -87,13 +96,11 @@ impl Session {
                     // The shortcut chooser covers the whole screen.
                     grid.invalidate()
                 }
-                let keys = &mut self.keys;
-                self.history
-                    .record(&dir, &[n], || edit(t, command, grid, keys, &dir, label))
+                edit(t, command, grid, &self.keys, &dir, label, &mut self.history)
             }
         };
         // A cancelled form leaves the keybed as it was; only the footer changes.
-        if matches!(result, Ok(Some(_))) && command != 'c' {
+        if !matches!(result, Ok(None)) && command != 'c' {
             grid.invalidate();
             self.reload();
         }
@@ -110,34 +117,29 @@ impl Session {
         let (a, b) = (from + 1, to + 1);
         let result = self
             .history
-            .record(&dir, &[a, b], || slots::exchange(&dir, a, b).map(Some));
+            .record(&dir, &[a, b], || slots::exchange(&dir, a, b));
         grid.invalidate();
         self.reload();
         match result {
             Ok(done) => {
                 grid.selected = to;
-                done.unwrap_or_default()
+                done
             }
             Err(e) => format!("Cannot move: {e}"),
         }
     }
 }
 
-fn validate_nonempty(v: &[String]) -> io::Result<()> {
-    if v[0].trim().is_empty() {
-        Err(io::Error::other("Enter a value, or cancel"))
-    } else {
-        Ok(())
-    }
-}
-// Returns what was saved, or None if the form was cancelled.
+// Saves the selected key from a form, or None if it was cancelled. Each save is one
+// undoable step taken when the form is submitted; if it fails the form stays open.
 fn edit(
     t: &mut Terminal,
     command: char,
     grid: &Grid,
-    keys: &mut [Key],
+    keys: &[Key],
     dir: &Path,
     label: &str,
+    history: &mut History,
 ) -> io::Result<Option<String>> {
     let i = grid.selected;
     let n = i + 1;
@@ -162,8 +164,7 @@ fn edit(
                     let Some(name) = chosen else {
                         return Ok(None);
                     };
-                    keys[i].save_action(dir, n, shortcut::action(&name))?;
-                    return Ok(Some(saved(&keys[i], n)));
+                    return save_action(history, dir, key, n, &shortcut::action(&name)).map(Some);
                 }
                 Ok(_) => {
                     "No shortcuts found. Create one in the Shortcuts app, then type its name".into()
@@ -178,52 +179,65 @@ fn edit(
         _ => unreachable!(),
     };
     let title = format!("Key {n:02} | {caption}");
+    let mut done = None;
     let answer = form::input(
         t,
         &title,
         fields,
         command == 'a',
         || grid.draw(keys, label, ""),
-        |v| match command {
-            'a' => open_streamdeck::layout::arguments(&v.join("\n"))
-                .map(|_| ())
-                .map_err(io::Error::other),
-            'd' if !matches!(v[0].as_str(), "action" | "icon") => {
-                Err(io::Error::other("Choose action or icon, or cancel"))
-            }
-            _ => validate_nonempty(v),
+        |v| {
+            let saved = match command {
+                'a' => save_action(history, dir, key, n, v),
+                'd' => match v[0].as_str() {
+                    what @ ("action" | "icon") => history.record(dir, &[n], || {
+                        model::remove(dir, n, what)?;
+                        Ok(format!("Removed the {what} from key {n:02}"))
+                    }),
+                    _ => Err(io::Error::other("Choose action or icon, or cancel")),
+                },
+                _ if v[0].trim().is_empty() => Err(io::Error::other("Enter a value, or cancel")),
+                'o' => {
+                    let app = ["/usr/bin/open", "-a", &v[0]].map(String::from);
+                    save_action(history, dir, key, n, &app)
+                }
+                'r' => save_action(history, dir, key, n, &shortcut::action(&v[0])),
+                'i' => {
+                    let path = match (v[0].strip_prefix("~/"), env::var_os("HOME")) {
+                        (Some(s), Some(h)) => PathBuf::from(h).join(s),
+                        _ => PathBuf::from(&v[0]),
+                    };
+                    let icon = model::convert_icon(dir, &path)?;
+                    history.record(dir, &[n], || {
+                        model::save_icon(dir, n, &icon)?;
+                        Ok(if key.broken() == Some("action") {
+                            format!("Saved key {n:02}; its action still needs repair")
+                        } else {
+                            format!("Saved key {n:02}: new icon")
+                        })
+                    })
+                }
+                _ => unreachable!(),
+            };
+            done = Some(saved?);
+            Ok(())
         },
     )?;
-    let Some(values) = answer else {
-        return Ok(None);
-    };
-    match command {
-        'a' => keys[i].save_action(dir, n, values)?,
-        'o' => keys[i].save_action(
-            dir,
-            n,
-            vec!["/usr/bin/open".into(), "-a".into(), values[0].clone()],
-        )?,
-        'r' => keys[i].save_action(dir, n, shortcut::action(&values[0]))?,
-        'i' => {
-            let path =
-                if let (Some(s), Some(h)) = (values[0].strip_prefix("~/"), env::var_os("HOME")) {
-                    PathBuf::from(h).join(s)
-                } else {
-                    PathBuf::from(&values[0])
-                };
-            keys[i].save_icon(dir, n, &path)?;
-            if keys[i].broken().is_none() {
-                return Ok(Some(format!("Saved key {n:02}: new icon")));
-            }
-        }
-        'd' => {
-            keys[i].remove(dir, n, &values[0])?;
-            return Ok(Some(format!("Removed the {} from key {n:02}", values[0])));
-        }
-        _ => unreachable!(),
-    }
-    Ok(Some(saved(&keys[i], n)))
+    Ok(answer.and(done))
+}
+
+fn save_action(
+    history: &mut History,
+    dir: &Path,
+    key: &Key,
+    n: usize,
+    lines: &[String],
+) -> io::Result<String> {
+    let args = model::command(lines)?;
+    history.record(dir, &[n], || {
+        model::save_action(dir, n, &args)?;
+        Ok(saved(&key.with_action(args.clone()), n))
+    })
 }
 
 fn saved(key: &Key, n: usize) -> String {

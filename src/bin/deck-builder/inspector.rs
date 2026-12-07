@@ -98,8 +98,9 @@ pub fn wrapped(text: &str, w: usize, limit: usize) -> Vec<String> {
         if !line.is_empty() {
             line.push(' ')
         }
-        for c in word.chars() {
-            if !line.is_empty() && text_width(&line) + width(c) > w {
+        let mut chars = word.chars().peekable();
+        while let Some(c) = chars.next() {
+            if !line.is_empty() && text_width(&line) + cells(c, chars.peek().copied()) > w {
                 lines.push(std::mem::take(&mut line));
                 if lines.len() >= limit {
                     return lines;
@@ -130,7 +131,7 @@ mod tests {
             wrapped("e\u{301}e\u{301}e\u{301}", 2, 9),
             ["e\u{301}e\u{301}", "e\u{301}"]
         );
-        for line in wrapped("🎵a🎵🎵 x", 3, 9) {
+        for line in wrapped("🎵a🎵🎵 x a❤\u{FE0F}⚡", 3, 9) {
             assert!(text_width(&line) <= 3, "{line}");
         }
     }
@@ -141,8 +142,8 @@ mod tests {
         key.args = [
             "deck:audio",
             "output",
-            "AppleUSBAudioEngine:CalDigit,Inc.:CalDigit TS4 Audio - Rear:3111400:1",
-            "CalDigit TS4 Audio - Rear",
+            "USB:Speaker",
+            "USB Speaker",
             "adjust",
             "4",
         ]
@@ -152,20 +153,12 @@ mod tests {
         let raw = rows.iter().position(|r| r == "RAW ACTION").unwrap();
         assert_eq!(
             rows[..3],
-            [
-                "WHAT IT DOES",
-                "Volume +4 on CalDigit TS4",
-                "Audio - Rear output."
-            ]
+            ["WHAT IT DOES", "Volume +4 on USB Speaker", "output."]
         );
-        assert!(
-            rows[raw + 1..]
-                .iter()
-                .any(|r| r.contains("AppleUSBAudioEngine"))
-        );
+        assert!(rows[raw + 1..].iter().any(|r| r.contains("USB:Speaker")));
         let mut f = String::new();
         draw(&mut f, 90, 30, 5, 16, &key, 12);
         assert!(f.contains("…") && f.contains("Edit command") && !f.contains("RAW"));
-        assert!(!f.contains("WHAT IT DOES") && f.contains("Audio - Rear output."));
+        assert!(!f.contains("WHAT IT DOES") && f.contains("output."));
     }
 }

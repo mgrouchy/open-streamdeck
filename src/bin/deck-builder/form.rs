@@ -1,7 +1,7 @@
 use super::{
     terminal::{self, Event, Terminal},
     theme::{
-        CANVAS, FG, FOCUS, MINT, PANEL, ROSE, at, button_at, button_row, clipped, field, row, width,
+        CANVAS, FG, FOCUS, MINT, PANEL, ROSE, at, button_at, button_row, cells, clipped, field, row,
     },
 };
 use std::io;
@@ -68,10 +68,11 @@ impl Draft {
     // First visible char of the cursor line in `cols` cells, and the cursor's cell offset from it.
     fn scroll(&self, cols: usize) -> (usize, usize) {
         let line = &self.lines[self.y];
+        let width = |i: usize| cells(line[i], line.get(i + 1).copied());
         let (mut left, mut used) = (self.x, 0);
-        while left > 0 && used + width(line[left - 1]) < cols {
+        while left > 0 && used + width(left - 1) < cols {
             left -= 1;
-            used += width(line[left]);
+            used += width(left);
         }
         (left, used)
     }
@@ -81,7 +82,7 @@ impl Draft {
         self.y = y;
         self.x = (left..line.len())
             .find(|&i| {
-                used += width(line[i]);
+                used += cells(line[i], line.get(i + 1).copied());
                 used > col
             })
             .unwrap_or(line.len())
@@ -99,6 +100,7 @@ impl Draft {
 
 const CONTROLS: &[(char, &str)] = &[('s', "Save ^S"), ('c', "Cancel Esc")];
 // Six terminal rows below the deck; the selected key stays visible during edits.
+// `validate` runs on submit and may also save: an error keeps the form open, text intact.
 pub fn input(
     t: &mut Terminal,
     title: &str,
@@ -247,6 +249,10 @@ mod tests {
         assert_eq!(draft.x, 4);
         draft.click(0, 0, 99);
         assert_eq!(draft.x, 6);
+        let mut hearts = Draft::new(vec!["❤\u{FE0F}⚡x".into()]);
+        assert_eq!(hearts.scroll(20), (0, 5));
+        hearts.click(0, 0, 3);
+        assert_eq!(hearts.x, 2);
         let mut emoji = Draft::new(vec!["a🎵e\u{301}x".into()]);
         emoji.click(0, 0, 2);
         assert_eq!(emoji.x, 1);

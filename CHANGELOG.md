@@ -5,6 +5,8 @@
 - `import-profile sync PROFILE` re-imports an Elgato profile in place and keeps hand-made bindings on unchanged slots, matching pages by their Elgato identity.
 - Live plugins run in their own process group and are stopped together with anything they started; previously a helper left running by `live` (as in the `clock` example) outlived every page change.
 - Actions and plugins no longer inherit an ignored SIGHUP. A plugin's long non-`image` output no longer closes its pipe.
+- A failed image write no longer disables the deck until it is replugged; faces are repainted at the next key press. A foreground `run` stops when its terminal closes.
+- Editor: moves, swaps, pastes, removals and undo are all-or-nothing and are rolled back after a crash or error; undo and clipboard copies are independent files; undo refuses to overwrite a key changed by another tool. Startup decodes icons in one batch (about 175 ms to 30 ms). Emoji widths, incomplete escape sequences, pastes containing an end marker and legacy mouse reports are handled.
 - `doctor` distinguishes a controller that exited from one that is running; a failed `daemon reload` is logged as a failure.
 
 ## 0.1.0 (2026-12-07)

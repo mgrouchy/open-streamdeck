@@ -2,7 +2,7 @@
 
 ## Size and verification
 
-On this Apple Silicon Mac the stripped controller with daemon and navigation support is about **365 KiB**; the separate audio and key helpers are loaded only for those actions. The controller has **zero external Rust crates**. `otool -L` shows only IOKit, CoreFoundation, and libSystem. It sleeps on the HID run loop: no file watcher, timer, or audio polling. It keeps the active page, shares a single blank JPEG, and only uploads changed key faces on a transition. Reconnect still uploads all faces.
+On this Apple Silicon Mac the stripped controller with daemon and navigation support is about **380 KiB**; the separate audio and key helpers are loaded only for those actions. The controller has **zero external Rust crates**. `otool -L` shows only IOKit, CoreFoundation, and libSystem. It sleeps on the HID run loop: no file watcher, timer, or audio polling. It keeps the active page, shares a single blank JPEG, and only uploads changed key faces on a transition. Reconnect still uploads all faces.
 
 With the migrated profile loaded under launchd, a release measurement build using an impossible USB vendor ID sampled at **4,160 KiB RSS and 0.0% CPU** at both 2 and 7 seconds. This measures waiting for a deck, not connected idle, button latency, or the cost of launched commands.
 

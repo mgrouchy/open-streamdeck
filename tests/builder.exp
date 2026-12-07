@@ -117,7 +117,7 @@ if {$case eq "new"} {
     file copy example/01.jpg "$path/04.jpg"
     putfile "$path/04.source.json" "{\"UUID\":\"com.example.kept\"}"
     putfile "$path/09.action" "/usr/bin/open\n-a\nNotes\n"
-    putfile "$path/13.action" "deck:audio\noutput\nAppleUSBAudioEngine:CalDigit,Inc.:CalDigit TS4 Audio - Rear:3111400:1\nCalDigit TS4 Audio - Rear\nadjust\n4\n"
+    putfile "$path/13.action" "deck:audio\noutput\nUSB:Speaker\nUSB Speaker\nadjust\n4\n"
     putfile "$path/02.source.json" "{}"
     putfile "$path/MIGRATION.txt" "Page 1 -> .\n02 \[1,0\] UNSUPPORTED (inactive): com.nuagic.myip.action | blank icon\n"
     proc slot {n} {
@@ -128,7 +128,7 @@ if {$case eq "new"} {
     }
     spawn $bin edit $path
     see "\033\[?1002h";see "s Start deck"
-    send -- "jjll";see "Volume +4 on CalDigit TS4";see "RAW ACTION";see "AppleUSBAudioEngine"
+    send -- "jjll";see "Volume +4 on USB Speaker";see "RAW ACTION";see "USB:Speaker"
     send -- "kkkh";see "My IP was imported from";see "kept in 02.source.json"
 
     # Drag 04 onto 09: both are occupied, so they swap, source settings included.
@@ -167,6 +167,15 @@ if {$case eq "new"} {
     equal [readfile "$path/04.action"] "/usr/bin/open\n-a\nFinder\n";equal [slot 04] {action jpg source.json}
     send -- "u";see "Undone: Pasted Finder onto key 04"
     equal [readfile "$path/04.action"] "/usr/bin/open\n-a\nNotes\n";equal [slot 04] {action}
+    # Reopening the layout being edited keeps its undo history.
+    send -- "p";see "● open";send -- "\r";see "s Start deck"
+    send -- "u";see "Undone: Pasted Finder onto key 15";equal [slot 15] {}
+    # A save that fails keeps the form open with the typed text, and changes nothing.
+    file attributes $path -permissions 0500
+    send -- "a";see "Executable first";send -- "/usr/bin/true\023";see "nothing changed"
+    send -- "\033\[F";see "01: /usr/bin/true"
+    file attributes $path -permissions 0700
+    send -- "\033";see "Cancelled; no changes";equal [slot 15] {}
     send -- "?";see "Workspace: keys and mouse";see "Double-click";send -- "x";see "s Start deck"
     send -- "q";see "\033\[?1002l";done
     equal [glob -nocomplain -directory $path .deck-builder-*] {}
@@ -180,7 +189,9 @@ if {$case eq "new"} {
     spawn $bin
     see "Broken";send -- "\r";see "plugin.test"
     send -- "lll";see "healthy";send -- "s";see "Start blocked: repair or remove invalid data on key 03"
-    send -- "a";see "relative";send -- "\025\033\[200~/bin/echo\rpasted\033\[201~\023";see "Saved key 03; its icon still needs repair"
+    send -- "a";see "relative";send -- "\025\033\[200~/bin/echo\rpasted\033\[201~"
+    # Keys sent with the paste are taken as pasted text; once the paste lands, ^S saves.
+    see "02: pasted";send -- "\023";see "Saved key 03; its icon still needs repair"
     equal [readfile "$path/03.action"] "/bin/echo\npasted\nkeep me\n"
     send -- "s";see "Start blocked:";send -- "d";see "Type action or icon";send -- "icon\r";see "Removed the icon from key 03"
     equal [file exists "$path/03.jpg"] 0

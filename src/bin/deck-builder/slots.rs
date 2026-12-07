@@ -1,13 +1,21 @@
-use super::model::{Scratch, publish, sync_dir};
+use super::model::{Scratch, sync_dir};
 use open_streamdeck::layout::KEYS;
 use std::{
-    fs, io,
-    os::unix::fs::MetadataExt,
+    fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{self, Write},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
 };
 
 // Everything that belongs to one key travels together.
 pub const PARTS: [&str; 3] = ["action", "jpg", "source.json"];
+
+// While a scratch directory holds a journal under this name, a change to the keys it
+// lists is in progress, and recovery puts every one of them back as the journal holds it.
+const PENDING: &str = "pending";
+// The journal's keys, so that recovery also removes parts a key did not have.
+const LIST: &str = "keys";
 
 fn part(dir: &Path, n: usize, ext: &str) -> PathBuf {
     dir.join(format!("{n:02}.{ext}"))
@@ -30,73 +38,6 @@ pub fn occupied(dir: &Path, n: usize) -> io::Result<bool> {
     Ok(false)
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
-        _ => false,
-    }
-}
-
-// Moves a file to a name that must be free. Linking first means an existing
-// destination is never replaced, and a crash leaves two names, never none.
-fn place(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::hard_link(from, to) {
-        Ok(()) => fs::remove_file(from),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        // Filesystems without hard links.
-        Err(_) if !exists(to)? => fs::rename(from, to),
-        Err(e) => Err(e),
-    }
-}
-
-// A link where possible, so snapshots are free and keep the preview cache warm.
-fn keep(from: &Path, to: &Path) -> io::Result<()> {
-    fs::hard_link(from, to).or_else(|_| fs::copy(from, to).map(|_| ()))
-}
-
-// Staged files are named FROM-TO.EXT while a move is in flight.
-fn staged(name: &str) -> Option<(usize, usize, &str)> {
-    let (slots, ext) = name.split_once('.')?;
-    let (from, to) = slots.split_once('-')?;
-    let slot = |s: &str| {
-        s.parse()
-            .ok()
-            .filter(|n| s.len() == 2 && (1..=KEYS).contains(n))
-    };
-    Some((
-        slot(from)?,
-        slot(to)?,
-        PARTS.into_iter().find(|&e| e == ext)?,
-    ))
-}
-
-// Puts each staged key file at its destination or, if that is taken, back where
-// it came from. True when nothing is left in the scratch directory to keep.
-pub fn recover(dir: &Path, scratch: &Path) -> bool {
-    let entries = match fs::read_dir(scratch) {
-        Ok(entries) => entries,
-        Err(e) => return e.kind() == io::ErrorKind::NotFound,
-    };
-    let mut clean = true;
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name();
-        let Some((from, to, ext)) = name.to_str().and_then(staged) else {
-            continue;
-        };
-        let path = entry.path();
-        let placed = [to, from].into_iter().any(|n| {
-            let dest = part(dir, n, ext);
-            if same_file(&path, &dest) {
-                return fs::remove_file(&path).is_ok();
-            }
-            place(&path, &dest).is_ok()
-        });
-        clean &= placed;
-    }
-    let _ = sync_dir(dir);
-    clean
-}
-
 fn check(n: usize) -> io::Result<()> {
     if (1..=KEYS).contains(&n) {
         Ok(())
@@ -108,7 +49,188 @@ fn check(n: usize) -> io::Result<()> {
     }
 }
 
-// Moves key `a` to `b`, swapping when `b` is occupied. Returns what happened.
+fn clear(path: &Path) -> io::Result<()> {
+    let removed = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match removed {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+// Moves a file to a name that must be free, so a file that appeared there meanwhile is
+// never replaced.
+fn place(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => fs::remove_file(from),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        // Filesystems without hard links.
+        Err(_) if !exists(to)? => fs::rename(from, to),
+        Err(e) => Err(e),
+    }
+}
+
+// A synced copy of a key file's contents, following links. Never a link to the original,
+// so writing to the original in place cannot change the copy.
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    if !fs::metadata(from)?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let bytes = fs::read(from)?;
+    let mut file = File::create_new(to)?;
+    file.write_all(&bytes)?;
+    file.sync_all()
+}
+
+// Like copy, but a link that leads nowhere is kept as that link, so a broken key can
+// still be moved, repaired and put back.
+fn save(from: &Path, to: &Path) -> io::Result<()> {
+    match copy(from, to) {
+        Err(_) if fs::symlink_metadata(from)?.is_symlink() && !from.try_exists()? => {
+            symlink(fs::read_link(from)?, to)
+        }
+        result => result,
+    }
+}
+
+// Tells whether a key file changed: a hash of its contents, or of where a broken link leads.
+fn digest(path: &Path) -> io::Result<Option<u64>> {
+    let mut hash = DefaultHasher::new();
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => fs::read(path)?.hash(&mut hash),
+        Ok(_) => return Err(io::Error::other("expected a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::read_link(path) {
+            Ok(target) => target.hash(&mut hash),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        },
+        Err(e) => return Err(e),
+    }
+    Ok(Some(hash.finish()))
+}
+
+fn digests(dir: &Path, slots: &[usize]) -> io::Result<Vec<Option<u64>>> {
+    slots
+        .iter()
+        .flat_map(|&n| PARTS.map(|ext| part(dir, n, ext)))
+        .map(|path| digest(&path))
+        .collect()
+}
+
+// Copies the keys' files into a journal and makes it the pending one.
+fn begin(dir: &Path, root: &Path, slots: &[usize]) -> io::Result<PathBuf> {
+    let draft = root.join("draft");
+    clear(&draft)?;
+    let written = (|| {
+        fs::create_dir(&draft)?;
+        let mut list = String::new();
+        for &n in slots {
+            check(n)?;
+            for ext in PARTS {
+                let file = part(dir, n, ext);
+                if exists(&file)? {
+                    save(&file, &part(&draft, n, ext))?
+                }
+            }
+            list.push_str(&format!("{n:02}\n"));
+        }
+        let mut file = File::create_new(draft.join(LIST))?;
+        file.write_all(list.as_bytes())?;
+        file.sync_all()?;
+        sync_dir(&draft)
+    })();
+    if let Err(e) = written {
+        let _ = clear(&draft);
+        return Err(e);
+    }
+    let pending = root.join(PENDING);
+    fs::rename(&draft, &pending)?;
+    Ok(pending)
+}
+
+// Renames the pending journal away before anything deletes it, so it is never seen half gone.
+fn retire(pending: &Path, to: &Path) -> io::Result<()> {
+    clear(to)?;
+    fs::rename(pending, to)?;
+    if let Some(root) = pending.parent() {
+        let _ = sync_dir(root);
+    }
+    Ok(())
+}
+
+// Puts every key the journal lists back as the journal holds it, removing parts it lacks.
+// It copies rather than moves, so an interrupted restore can simply run again. Files that
+// already match are left alone, so rolling back a change that wrote nothing writes nothing.
+fn restore(dir: &Path, journal: &Path) -> io::Result<()> {
+    let list = fs::read_to_string(journal.join(LIST))?;
+    let temp = journal.with_file_name("restoring");
+    for line in list.lines() {
+        let n = line.parse().map_err(io::Error::other)?;
+        check(n)?;
+        for ext in PARTS {
+            let (kept, live) = (part(journal, n, ext), part(dir, n, ext));
+            if exists(&kept)? {
+                if digest(&kept)? == digest(&live).unwrap_or(None) {
+                    continue;
+                }
+                clear(&temp)?;
+                save(&kept, &temp)?;
+                fs::rename(&temp, &live)?;
+            } else if exists(&live)? {
+                fs::remove_file(&live)?;
+            }
+        }
+    }
+    sync_dir(dir)
+}
+
+// Runs `change` on keys `slots` all or nothing. If it fails, or the editor stops before it
+// finishes, every one of those keys is put back as it was: at once, or by the next load.
+// On success the journal, the keys as they were before, is kept at `keep`.
+fn transact<T>(
+    dir: &Path,
+    root: &Path,
+    slots: &[usize],
+    keep: &Path,
+    change: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    if !recover(dir, root) {
+        return Err(io::Error::other(
+            "an earlier change could not be put back yet; nothing changed",
+        ));
+    }
+    let pending = begin(dir, root, slots)?;
+    let result = sync_dir(root).and_then(|()| change()).and_then(|done| {
+        sync_dir(dir)?;
+        retire(&pending, keep)?;
+        Ok(done)
+    });
+    result.map_err(|e| {
+        match restore(dir, &pending).and_then(|()| retire(&pending, &root.join("rolled-back"))) {
+            Ok(()) => io::Error::new(e.kind(), format!("{e}; nothing changed")),
+            Err(r) => io::Error::other(format!(
+                "{e}; putting the keys back failed too ({r}); the editor retries before the next change, on exit and when the layout is next opened"
+            )),
+        }
+    })
+}
+
+// Rolls back a change left in progress in `scratch`. True when nothing there is still needed.
+pub fn recover(dir: &Path, scratch: &Path) -> bool {
+    let pending = scratch.join(PENDING);
+    match fs::symlink_metadata(&pending) {
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+        Ok(_) => restore(dir, &pending)
+            .and_then(|()| retire(&pending, &scratch.join("rolled-back")))
+            .is_ok(),
+    }
+}
+
+// Moves key `a` to `b`, swapping when `b` is occupied. Returns what happened. Run it
+// through History::record, which puts both keys back if any step fails.
 pub fn exchange(dir: &Path, a: usize, b: usize) -> io::Result<String> {
     check(a)?;
     check(b)?;
@@ -118,27 +240,24 @@ pub fn exchange(dir: &Path, a: usize, b: usize) -> io::Result<String> {
             "Key {a:02} is empty; nothing to move"
         )));
     }
-    let scratch = Scratch::new(dir)?;
-    let hold = |ext| scratch.0.join(format!("{a:02}-{b:02}.{ext}"));
+    // Renames keep each file, so the icon preview cache stays warm.
+    let hold = Scratch::new(dir)?;
+    let held = |ext| hold.0.join(ext);
     for ext in PARTS {
         if exists(&part(dir, a, ext))? {
-            place(&part(dir, a, ext), &hold(ext))?
+            place(&part(dir, a, ext), &held(ext))?
         }
     }
-    sync_dir(&scratch.0)?;
-    sync_dir(dir)?;
     for ext in PARTS {
         if exists(&part(dir, b, ext))? {
             place(&part(dir, b, ext), &part(dir, a, ext))?
         }
     }
-    sync_dir(dir)?;
     for ext in PARTS {
-        if exists(&hold(ext))? {
-            place(&hold(ext), &part(dir, b, ext))?
+        if exists(&held(ext))? {
+            place(&held(ext), &part(dir, b, ext))?
         }
     }
-    sync_dir(dir)?;
     Ok(match (full_a, full_b) {
         (true, true) => format!("Swapped keys {a:02} and {b:02}"),
         (true, false) => format!("Moved key {a:02} to {b:02}"),
@@ -150,10 +269,12 @@ struct Step {
     path: PathBuf,
     slots: Vec<usize>,
     done: String,
+    // What the change left in each part of each key, to detect changes made since.
+    after: Vec<Option<u64>>,
 }
 
-// Undo for this editor session: before each change, the affected keys' files
-// are kept in a scratch directory that is removed on exit.
+// Undo for this editor session. Each change keeps a copy of the affected keys' files in a
+// scratch directory inside the layout, removed on exit.
 #[derive(Default)]
 pub struct History {
     root: Option<Scratch>,
@@ -162,75 +283,72 @@ pub struct History {
 }
 
 impl History {
-    // Snapshots `slots`, runs `change`, and keeps the snapshot if it reports a change.
+    fn root(&mut self, dir: &Path) -> io::Result<PathBuf> {
+        if self.root.is_none() {
+            let root = Scratch::new(dir)?;
+            // Recovery must be able to find a journal after a crash.
+            sync_dir(dir)?;
+            self.root = Some(root);
+        }
+        Ok(self.root.as_ref().unwrap().0.clone())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    // Runs `change` on keys `slots` as one undoable step, all or nothing.
     pub fn record(
         &mut self,
         dir: &Path,
         slots: &[usize],
-        change: impl FnOnce() -> io::Result<Option<String>>,
-    ) -> io::Result<Option<String>> {
-        if self.root.is_none() {
-            self.root = Some(Scratch::new(dir)?);
-        }
-        let path = self.root.as_ref().unwrap().0.join(self.made.to_string());
+        change: impl FnOnce() -> io::Result<String>,
+    ) -> io::Result<String> {
+        let root = self.root(dir)?;
+        let path = root.join(self.made.to_string());
         self.made += 1;
-        fs::create_dir(&path)?;
-        let snapshot = || {
-            for &n in slots {
-                check(n)?;
-                for ext in PARTS {
-                    let file = part(dir, n, ext);
-                    if exists(&file)? {
-                        keep(&file, &part(&path, n, ext))?
-                    }
-                }
-            }
-            Ok(())
-        };
-        let result = snapshot().and_then(|()| change());
-        match &result {
-            Ok(Some(done)) => self.steps.push(Step {
-                path,
-                slots: slots.to_vec(),
-                done: done.clone(),
-            }),
-            _ => {
-                let _ = fs::remove_dir_all(&path);
-            }
-        }
-        result
+        let (done, after) = transact(dir, &root, slots, &path, || {
+            let done = change()?;
+            Ok((done, digests(dir, slots)?))
+        })?;
+        self.steps.push(Step {
+            path,
+            slots: slots.to_vec(),
+            done: done.clone(),
+            after,
+        });
+        Ok(done)
     }
 
-    // Puts the most recent change's keys back. Returns its description and keys.
+    // Puts the most recent step's keys back, all or nothing, unless something else changed
+    // them since: undo never overwrites a change it did not make. Returns the step's
+    // description and keys.
     pub fn undo(&mut self, dir: &Path) -> io::Result<Option<(String, Vec<usize>)>> {
-        let Some(step) = self.steps.pop() else {
+        if self.steps.is_empty() {
             return Ok(None);
-        };
-        // Restore first and delete after, so an interruption leaves extra files, not fewer.
-        let mut added = vec![];
-        for &n in &step.slots {
-            for ext in PARTS {
-                let kept = part(&step.path, n, ext);
-                if exists(&kept)? {
-                    fs::rename(&kept, part(dir, n, ext))?
-                } else {
-                    added.push(part(dir, n, ext))
-                }
-            }
         }
-        sync_dir(dir)?;
-        for file in added {
-            if exists(&file)? {
-                fs::remove_file(file)?
-            }
+        let root = self.root(dir)?;
+        let step = self.steps.last().unwrap();
+        let now = digests(dir, &step.slots)?;
+        if let Some(i) = (0..now.len()).find(|&i| now[i] != step.after[i]) {
+            return Err(io::Error::other(format!(
+                "key {:02} changed outside the editor after “{}”; nothing changed",
+                step.slots[i / PARTS.len()],
+                step.done
+            )));
         }
-        sync_dir(dir)?;
+        let undone = root.join("undone");
+        transact(dir, &root, &step.slots, &undone, || {
+            restore(dir, &step.path)
+        })?;
+        let _ = fs::remove_dir_all(undone);
+        let step = self.steps.pop().unwrap();
         let _ = fs::remove_dir_all(&step.path);
         Ok(Some((step.done, step.slots)))
     }
 }
 
-// The files of one copied key, kept until the editor exits or copies again.
+// A copy of one key's files, kept until the editor exits or copies again.
 pub struct Clipboard {
     files: Scratch,
     pub caption: String,
@@ -248,28 +366,26 @@ impl Clipboard {
         for ext in PARTS {
             let file = part(dir, n, ext);
             if exists(&file)? {
-                keep(&file, &files.0.join(ext))?
+                copy(&file, &files.0.join(ext))
+                    .map_err(|e| io::Error::new(e.kind(), format!("{n:02}.{ext}: {e}")))?
             }
         }
         Ok(Self { files, caption })
     }
 
-    // Replaces every file of key `n` with the copy, including removing parts the copy lacks.
+    // Replaces every file of key `n` with the copy, including removing parts the copy
+    // lacks. Run it through History::record, which puts the key back if any step fails.
     pub fn paste(&self, dir: &Path, n: usize) -> io::Result<()> {
         check(n)?;
         let staging = Scratch::new(dir)?;
         for ext in PARTS {
-            let copied = self.files.0.join(ext);
+            let (copied, file) = (self.files.0.join(ext), part(dir, n, ext));
             if exists(&copied)? {
                 let temp = staging.0.join(ext);
-                fs::copy(&copied, &temp)?;
-                publish(dir, &temp, &part(dir, n, ext))?
-            }
-        }
-        for ext in PARTS {
-            let file = part(dir, n, ext);
-            if !exists(&self.files.0.join(ext))? && exists(&file)? {
-                fs::remove_file(file)?
+                copy(&copied, &temp)?;
+                fs::rename(&temp, &file)?;
+            } else if exists(&file)? {
+                fs::remove_file(&file)?;
             }
         }
         sync_dir(dir)
@@ -278,7 +394,11 @@ impl Clipboard {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::model::Key, *};
+    use super::{super::model, *};
+    use std::{
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
 
     fn profile() -> Scratch {
         Scratch::new(&std::env::temp_dir()).unwrap()
@@ -312,6 +432,36 @@ mod tests {
             .count()
     }
 
+    fn mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+    }
+
+    // Leaves the editor's files as if it had died, then opens the layout as the next editor would.
+    fn crash_and_reload(dir: &Path, history: History) {
+        let root = history.root.as_ref().unwrap().0.clone();
+        std::mem::forget(history);
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        fs::rename(&root, dir.join(format!(".deck-builder-{dead}-0"))).unwrap();
+        model::load(dir).unwrap();
+        assert_eq!(leftovers(dir), 0);
+    }
+
+    // Runs `partial` inside a recorded change and stops the editor there.
+    fn crash_during(history: &mut History, dir: &Path, slots: &[usize], partial: impl FnOnce()) {
+        let stopped = catch_unwind(AssertUnwindSafe(|| {
+            history.record(dir, slots, || {
+                partial();
+                panic!("editor stopped")
+            })
+        }));
+        assert!(stopped.is_err());
+    }
+
+    const FOUR: [&str; 3] = ["four\n", "jpg4", "-"];
+    const NINE: [&str; 3] = ["nine\n", "jpg9", "{\"nine\":9}"];
+
     #[test]
     fn moves_and_swaps_every_part_together() {
         let p = profile();
@@ -330,35 +480,183 @@ mod tests {
         assert_eq!(leftovers(dir), 0);
     }
 
+    // Wherever a move or swap stops, the next load puts both keys back whole.
     #[test]
-    fn interrupted_moves_are_finished_or_rolled_back_never_lost() {
+    fn interrupted_moves_are_rolled_back_whole_at_the_next_load() {
+        let stops: [&dyn Fn(&Path); 5] = [
+            // Every file moved, but the change was never committed.
+            &|dir| {
+                exchange(dir, 4, 9).unwrap();
+            },
+            // 04 staged, 09's action moved to 04, 09's icon not yet.
+            &|dir| {
+                let held = dir.join("held");
+                fs::create_dir(&held).unwrap();
+                fs::rename(part(dir, 4, "action"), held.join("action")).unwrap();
+                fs::rename(part(dir, 4, "jpg"), held.join("jpg")).unwrap();
+                fs::rename(part(dir, 9, "action"), part(dir, 4, "action")).unwrap();
+            },
+            // Linked to the new name, old name not yet removed.
+            &|dir| fs::hard_link(part(dir, 9, "source.json"), part(dir, 4, "source.json")).unwrap(),
+            // Swap finished except for one held file.
+            &|dir| {
+                fs::remove_file(part(dir, 4, "action")).unwrap();
+                fs::rename(part(dir, 9, "action"), part(dir, 4, "action")).unwrap();
+                fs::write(part(dir, 9, "action"), "four\n").unwrap();
+                fs::rename(part(dir, 9, "jpg"), part(dir, 4, "jpg")).unwrap();
+            },
+            // Nothing moved yet.
+            &|_| (),
+        ];
+        for stop in stops {
+            let p = profile();
+            let dir = &p.0;
+            fill(dir, 4, FOUR);
+            fill(dir, 9, NINE);
+            let mut history = History::default();
+            crash_during(&mut history, dir, &[4, 9], || stop(dir));
+            let _ = fs::remove_dir_all(dir.join("held"));
+            crash_and_reload(dir, history);
+            assert_eq!(
+                (slot(dir, 4), slot(dir, 9)),
+                (
+                    FOUR.map(String::from).to_vec(),
+                    NINE.map(String::from).to_vec()
+                )
+            );
+        }
+    }
+
+    // An undo of a swap that stops part way leaves the swap whole: the journal of the undo
+    // outlives the sweep of the dead editor's directory until it has been applied.
+    #[test]
+    fn interrupted_undo_of_a_swap_keeps_both_keys() {
         let p = profile();
         let dir = &p.0;
-        // Interrupted after 04 was staged but before 09 moved: 04 goes back.
-        fill(dir, 9, ["nine\n", "-", "-"]);
-        let staged = Scratch::new(dir).unwrap();
-        fs::write(staged.0.join("04-09.action"), "four\n").unwrap();
-        // Interrupted after 09's icon moved to 04: the staged icon finishes the swap.
-        fs::write(part(dir, 4, "jpg"), "jpg9").unwrap();
-        fs::write(staged.0.join("04-09.jpg"), "jpg4").unwrap();
-        fs::write(staged.0.join("unrelated temp"), "").unwrap();
-        drop(staged);
-        assert_eq!(slot(dir, 4), ["four\n", "jpg9", "-"]);
-        assert_eq!(slot(dir, 9), ["nine\n", "jpg4", "-"]);
-        assert_eq!(leftovers(dir), 0);
+        fill(dir, 4, FOUR);
+        fill(dir, 9, NINE);
+        let mut history = History::default();
+        history
+            .record(dir, &[4, 9], || exchange(dir, 4, 9))
+            .unwrap();
+        let step = history.steps[0].path.clone();
+        let root = history.root.as_ref().unwrap().0.clone();
+        let stopped = catch_unwind(AssertUnwindSafe(|| {
+            transact::<()>(dir, &root, &[4, 9], &root.join("undone"), || {
+                // Key 04 is back; 09 still holds 04's files.
+                for ext in PARTS {
+                    let _ = fs::remove_file(part(dir, 4, ext));
+                    if exists(&part(&step, 4, ext)).unwrap() {
+                        fs::copy(part(&step, 4, ext), part(dir, 4, ext)).unwrap();
+                    }
+                }
+                panic!("editor stopped")
+            })
+        }));
+        assert!(stopped.is_err());
+        crash_and_reload(dir, history);
+        assert_eq!(slot(dir, 4), NINE.map(String::from));
+        assert_eq!(slot(dir, 9), FOUR.map(String::from));
+    }
 
-        // With both names taken the file stays in the scratch directory.
-        fill(dir, 5, ["five\n", "-", "-"]);
-        fill(dir, 6, ["six\n", "-", "-"]);
-        let staged = Scratch::new(dir).unwrap();
-        let path = staged.0.clone();
-        fs::write(path.join("05-06.action"), "extra\n").unwrap();
-        drop(staged);
-        assert_eq!(
-            fs::read_to_string(path.join("05-06.action")).unwrap(),
-            "extra\n"
+    // An error part way through a change, or through an undo, puts every key back at once,
+    // records nothing and keeps the earlier steps.
+    #[test]
+    fn failed_changes_put_every_key_back_and_keep_history() {
+        let p = profile();
+        let dir = &p.0;
+        fill(dir, 4, ["/bin/four\n", "jpg4", "-"]);
+        fill(dir, 7, ["/bin/seven\n", "-", "{\"seven\":7}"]);
+        fill(dir, 9, NINE);
+        let mut history = History::default();
+        history
+            .record(dir, &[4, 9], || exchange(dir, 4, 9))
+            .unwrap();
+        let clip = Clipboard::copy(dir, 9, "four".into()).unwrap();
+        // The second part cannot be read, after the first was pasted.
+        mode(&clip.files.0.join("jpg"), 0o000);
+        let failed = history.record(dir, &[7], || clip.paste(dir, 7).map(|()| "pasted".into()));
+        mode(&clip.files.0.join("jpg"), 0o600);
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .ends_with("; nothing changed")
         );
-        fs::remove_dir_all(path).unwrap();
+        assert_eq!(slot(dir, 7), ["/bin/seven\n", "-", "{\"seven\":7}"]);
+        let failed = history.record(dir, &[4, 9], || {
+            exchange(dir, 4, 9)?;
+            Err(io::Error::other("disk full"))
+        });
+        assert_eq!(
+            failed.unwrap_err().to_string(),
+            "disk full; nothing changed"
+        );
+        assert_eq!(slot(dir, 4), NINE.map(String::from));
+        // A layout that became read-only: the change fails, and so would any rewrite.
+        mode(dir, 0o500);
+        let failed = history.record(dir, &[7], || clip.paste(dir, 7).map(|()| "pasted".into()));
+        mode(dir, 0o700);
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .ends_with("; nothing changed")
+        );
+        assert_eq!(slot(dir, 7), ["/bin/seven\n", "-", "{\"seven\":7}"]);
+        assert_eq!(history.steps.len(), 1);
+
+        // Undo fails on key 09 after putting 04 back: both stay swapped, and undo can retry.
+        let kept = part(&history.steps[0].path, 9, "action");
+        mode(&kept, 0o000);
+        assert!(
+            history
+                .undo(dir)
+                .unwrap_err()
+                .to_string()
+                .ends_with("; nothing changed")
+        );
+        mode(&kept, 0o600);
+        assert_eq!(slot(dir, 4), NINE);
+        assert_eq!(slot(dir, 9), ["/bin/four\n", "jpg4", "-"]);
+        assert_eq!(
+            history.undo(dir).unwrap().unwrap().0,
+            "Swapped keys 04 and 09"
+        );
+        assert_eq!(slot(dir, 4), ["/bin/four\n", "jpg4", "-"]);
+        assert_eq!(slot(dir, 9), NINE);
+        drop((history, clip));
+        assert_eq!(leftovers(dir), 0);
+    }
+
+    // When even the rollback fails, its journal is kept and applied before anything else.
+    #[test]
+    fn a_failed_rollback_is_retried_before_the_next_change() {
+        let p = profile();
+        let dir = &p.0;
+        fill(dir, 7, ["/bin/seven\n", "-", "-"]);
+        let mut history = History::default();
+        let failed = history.record(dir, &[7], || {
+            fs::write(part(dir, 7, "action"), "/bin/half\n")?;
+            mode(dir, 0o500);
+            Err(io::Error::other("stopped"))
+        });
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("putting the keys back failed too")
+        );
+        assert_eq!(slot(dir, 7), ["/bin/half\n", "-", "-"]);
+        assert!(history.record(dir, &[1], || Ok("never".into())).is_err());
+        mode(dir, 0o700);
+        let saved = history.record(dir, &[1], || {
+            model::save_action(dir, 1, &["/bin/one".into()])?;
+            Ok("Saved key 01".into())
+        });
+        assert_eq!(saved.unwrap(), "Saved key 01");
+        assert_eq!(slot(dir, 7), ["/bin/seven\n", "-", "-"]);
+        assert_eq!(history.steps.len(), 1);
     }
 
     #[test]
@@ -367,22 +665,13 @@ mod tests {
         let dir = &p.0;
         fill(dir, 4, ["/bin/old\n", "jpg4", "{}"]);
         let mut history = History::default();
-        let mut key = Key::default();
         let saved = history.record(dir, &[4], || {
-            key.save_action(dir, 4, vec!["/bin/new".into()])?;
-            Ok(Some("Saved key 04".into()))
+            model::save_action(dir, 4, &["/bin/new".into()])?;
+            Ok("Saved key 04".into())
         });
-        assert_eq!(saved.unwrap().as_deref(), Some("Saved key 04"));
-        let moved = history.record(dir, &[4, 9], || exchange(dir, 4, 9).map(Some));
-        assert_eq!(moved.unwrap().as_deref(), Some("Moved key 04 to 09"));
-        // Cancelled and failed changes leave nothing to undo.
-        assert_eq!(history.record(dir, &[1], || Ok(None)).unwrap(), None);
-        assert!(
-            history
-                .record(dir, &[2], || Err(io::Error::other("no")))
-                .is_err()
-        );
-
+        assert_eq!(saved.unwrap(), "Saved key 04");
+        let moved = history.record(dir, &[4, 9], || exchange(dir, 4, 9));
+        assert_eq!(moved.unwrap(), "Moved key 04 to 09");
         let (done, slots) = history.undo(dir).unwrap().unwrap();
         assert_eq!((done.as_str(), slots), ("Moved key 04 to 09", vec![4, 9]));
         assert_eq!(slot(dir, 4), ["/bin/new\n", "jpg4", "{}"]);
@@ -394,6 +683,115 @@ mod tests {
         assert_eq!(leftovers(dir), 0);
     }
 
+    // Undo refuses to replace or delete files that something else changed since the step.
+    #[test]
+    fn undo_never_overwrites_outside_changes() {
+        let p = profile();
+        let dir = &p.0;
+        fill(dir, 4, ["/bin/old\n", "-", "-"]);
+        let mut history = History::default();
+        history
+            .record(dir, &[4, 9], || exchange(dir, 4, 9))
+            .unwrap();
+        fs::write(part(dir, 9, "jpg"), "new art").unwrap();
+        let refused = history.undo(dir).unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            "key 09 changed outside the editor after “Moved key 04 to 09”; nothing changed"
+        );
+        assert_eq!(slot(dir, 9), ["/bin/old\n", "new art", "-"]);
+        assert_eq!(slot(dir, 4), ["-", "-", "-"]);
+        fs::remove_file(part(dir, 9, "jpg")).unwrap();
+        // Written in place, same length: still a change.
+        fs::write(part(dir, 9, "action"), "/bin/new\n").unwrap();
+        assert!(history.undo(dir).is_err());
+        fs::write(part(dir, 9, "action"), "/bin/old\n").unwrap();
+        assert_eq!(history.undo(dir).unwrap().unwrap().0, "Moved key 04 to 09");
+        assert_eq!(slot(dir, 4), ["/bin/old\n", "-", "-"]);
+    }
+
+    // Undo and clipboard copies are never links to live files, so an in-place write to a
+    // key cannot change what undo or paste puts back.
+    #[test]
+    fn saved_copies_are_independent_of_live_files() {
+        let p = profile();
+        let dir = &p.0;
+        fill(dir, 4, ["/bin/old\n", "jpg4", "-"]);
+        let mut history = History::default();
+        history
+            .record(dir, &[4, 9], || exchange(dir, 4, 9))
+            .unwrap();
+        let clip = Clipboard::copy(dir, 9, "old".into()).unwrap();
+        for ext in ["action", "jpg"] {
+            assert_eq!(fs::metadata(part(dir, 9, ext)).unwrap().nlink(), 1);
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(part(dir, 9, "action"))
+            .unwrap();
+        file.write_all(b"/bin/edited-in-place\n").unwrap();
+        drop(file);
+        history
+            .record(dir, &[12], || clip.paste(dir, 12).map(|()| "pasted".into()))
+            .unwrap();
+        assert_eq!(slot(dir, 12), ["/bin/old\n", "jpg4", "-"]);
+        assert_eq!(
+            fs::read_to_string(part(&history.steps[0].path, 4, "action")).unwrap(),
+            "/bin/old\n"
+        );
+    }
+
+    // A linked icon is copied by its contents; a broken link still moves and comes back.
+    #[test]
+    fn linked_key_files_copy_paste_move_and_undo() {
+        let p = profile();
+        let dir = &p.0;
+        fs::create_dir(dir.join("art")).unwrap();
+        fs::write(dir.join("art/play.jpg"), "PLAY").unwrap();
+        fill(dir, 4, ["/bin/four\n", "-", "-"]);
+        symlink("art/play.jpg", part(dir, 4, "jpg")).unwrap();
+        fill(dir, 7, ["/bin/seven\n", "jpg7", "-"]);
+        symlink("missing.jpg", part(dir, 8, "jpg")).unwrap();
+        let clip = Clipboard::copy(dir, 4, "four".into()).unwrap();
+        let mut history = History::default();
+        history
+            .record(dir, &[7], || clip.paste(dir, 7).map(|()| "pasted".into()))
+            .unwrap();
+        assert_eq!(slot(dir, 7), ["/bin/four\n", "PLAY", "-"]);
+        assert!(
+            !fs::symlink_metadata(part(dir, 7, "jpg"))
+                .unwrap()
+                .is_symlink()
+        );
+        history
+            .record(dir, &[4, 9], || exchange(dir, 4, 9))
+            .unwrap();
+        assert_eq!(slot(dir, 9), ["/bin/four\n", "PLAY", "-"]);
+        history
+            .record(dir, &[8, 10], || exchange(dir, 8, 10))
+            .unwrap();
+        assert_eq!(
+            fs::read_link(part(dir, 10, "jpg")).unwrap(),
+            Path::new("missing.jpg")
+        );
+        assert!(Clipboard::copy(dir, 10, "broken".into()).is_err());
+        history
+            .record(dir, &[10], || {
+                model::remove(dir, 10, "icon").map(|()| "removed".into())
+            })
+            .unwrap();
+        for _ in 0..4 {
+            history.undo(dir).unwrap().unwrap();
+        }
+        assert_eq!(
+            fs::read_link(part(dir, 8, "jpg")).unwrap(),
+            Path::new("missing.jpg")
+        );
+        assert_eq!(slot(dir, 4), ["/bin/four\n", "PLAY", "-"]);
+        assert_eq!(slot(dir, 7), ["/bin/seven\n", "jpg7", "-"]);
+    }
+
     #[test]
     fn paste_copies_the_key_as_it_was_and_replaces_every_part() {
         let p = profile();
@@ -401,9 +799,7 @@ mod tests {
         fill(dir, 4, ["/bin/four\n", "jpg4", "{\"kept\":4}"]);
         fill(dir, 7, ["/bin/seven\n", "jpg7", "-"]);
         let clip = Clipboard::copy(dir, 4, "four".into()).unwrap();
-        Key::default()
-            .save_action(dir, 4, vec!["/bin/changed".into()])
-            .unwrap();
+        model::save_action(dir, 4, &["/bin/changed".into()]).unwrap();
         clip.paste(dir, 7).unwrap();
         assert_eq!(slot(dir, 7), ["/bin/four\n", "jpg4", "{\"kept\":4}"]);
         fs::remove_file(part(dir, 4, "jpg")).unwrap();

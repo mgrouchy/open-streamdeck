@@ -241,8 +241,7 @@ mod tests {
     fn saves_the_three_line_action_and_reads_it_back() {
         let dir = env::temp_dir().join(format!("deck-shortcut-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let mut key = Key::default();
-        let saved = key.save_action(&dir, 4, action("🎬 Movie time"));
+        let saved = super::super::model::save_action(&dir, 4, &action("🎬 Movie time"));
         let text = std::fs::read_to_string(dir.join("04.action"));
         let keys = super::super::model::load(&dir);
         std::fs::remove_dir_all(&dir).unwrap();

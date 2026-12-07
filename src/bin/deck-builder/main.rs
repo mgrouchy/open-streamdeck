@@ -202,10 +202,21 @@ fn run() -> io::Result<()> {
             'p' => {
                 grid.invalidate();
                 match choose(&mut t, &lib, Some(&dir)) {
-                    Ok(Some((dir, keys))) => {
-                        session = Session::new(dir, keys);
-                        grid = Grid::default();
+                    // Undo history belongs to the layout being edited; reopening it keeps it.
+                    Ok(Some((chosen, keys))) if chosen == dir => {
+                        session.keys = keys;
                         status.clear()
+                    }
+                    Ok(Some((chosen, keys))) => {
+                        status = if session.has_history() {
+                            format!(
+                                "Undo history for {label} cleared: undo applies to the layout being edited"
+                            )
+                        } else {
+                            String::new()
+                        };
+                        session = Session::new(chosen, keys);
+                        grid = Grid::default();
                     }
                     Ok(None) => (),
                     Err(e) => status = e.to_string(),

@@ -20,7 +20,7 @@ pub fn at(out: &mut String, y: usize, x: usize) {
     write!(out, "\x1b[{y};{x}H").unwrap()
 }
 // Terminal cells per char. Approximate: combining marks, joiners and variation
-// selectors take none; common East Asian wide, fullwidth and emoji blocks take two.
+// selectors take none; common East Asian wide, fullwidth and emoji take two.
 pub fn width(c: char) -> usize {
     const ZERO: &[(u32, u32)] = &[
         (0x0300, 0x036F),
@@ -36,8 +36,40 @@ pub fn width(c: char) -> usize {
     ];
     const WIDE: &[(u32, u32)] = &[
         (0x1100, 0x115F),
+        // Symbols drawn as emoji by default, such as ⌛ ⏰ ⚡ ✅ ✨ ❌ ⭐.
         (0x231A, 0x231B),
+        (0x23E9, 0x23EC),
+        (0x23F0, 0x23F0),
+        (0x23F3, 0x23F3),
+        (0x25FD, 0x25FE),
         (0x2614, 0x2615),
+        (0x2648, 0x2653),
+        (0x267F, 0x267F),
+        (0x2693, 0x2693),
+        (0x26A1, 0x26A1),
+        (0x26AA, 0x26AB),
+        (0x26BD, 0x26BE),
+        (0x26C4, 0x26C5),
+        (0x26CE, 0x26CE),
+        (0x26D4, 0x26D4),
+        (0x26EA, 0x26EA),
+        (0x26F2, 0x26F3),
+        (0x26F5, 0x26F5),
+        (0x26FA, 0x26FA),
+        (0x26FD, 0x26FD),
+        (0x2705, 0x2705),
+        (0x270A, 0x270B),
+        (0x2728, 0x2728),
+        (0x274C, 0x274C),
+        (0x274E, 0x274E),
+        (0x2753, 0x2755),
+        (0x2757, 0x2757),
+        (0x2795, 0x2797),
+        (0x27B0, 0x27B0),
+        (0x27BF, 0x27BF),
+        (0x2B1B, 0x2B1C),
+        (0x2B50, 0x2B50),
+        (0x2B55, 0x2B55),
         (0x2E80, 0x303E),
         (0x3041, 0x33FF),
         (0x3400, 0x4DBF),
@@ -48,8 +80,14 @@ pub fn width(c: char) -> usize {
         (0xFE30, 0xFE4F),
         (0xFF00, 0xFF60),
         (0xFFE0, 0xFFE6),
+        (0x1F004, 0x1F004),
+        (0x1F0CF, 0x1F0CF),
+        (0x1F18E, 0x1F18E),
+        (0x1F191, 0x1F19A),
+        (0x1F200, 0x1F2FF),
         (0x1F300, 0x1F64F),
         (0x1F680, 0x1F6FF),
+        (0x1F7E0, 0x1F7F0),
         (0x1F900, 0x1F9FF),
         (0x1FA70, 0x1FAFF),
         (0x20000, 0x3FFFD),
@@ -67,18 +105,32 @@ pub fn width(c: char) -> usize {
         1
     }
 }
+// Cells for `c` followed by `next`: emoji presentation (U+FE0F) makes a narrow symbol wide.
+pub fn cells(c: char, next: Option<char>) -> usize {
+    match width(c) {
+        1 if next == Some('\u{FE0F}') => 2,
+        w => w,
+    }
+}
+fn each_cells(text: &str) -> impl Iterator<Item = (char, usize)> + '_ {
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = chars.next()?;
+        Some((c, cells(c, chars.peek().copied())))
+    })
+}
 pub fn text_width(text: &str) -> usize {
-    text.chars().map(width).sum()
+    each_cells(text).map(|(_, n)| n).sum()
 }
 // Never splits a wide char; zero-width marks stay with the char they follow.
 pub fn clipped(text: &str, max: usize) -> String {
     let mut used = 0;
-    text.chars()
-        .take_while(|&c| {
-            used += width(c);
+    each_cells(text)
+        .take_while(|&(_, n)| {
+            used += n;
             used <= max
         })
-        .map(|c| if c.is_control() { '�' } else { c })
+        .map(|(c, _)| if c.is_control() { '�' } else { c })
         .collect()
 }
 pub fn field(out: &mut String, y: usize, x: usize, width: usize, text: &str, bg: &str, fg: &str) {
@@ -162,6 +214,25 @@ mod tests {
         assert_eq!(text_width("🎵 Music"), 8);
         assert_eq!(text_width("Cafe\u{301}"), 4);
         assert_eq!(text_width("👍\u{FE0F}\u{200D}"), 2);
+        for emoji in [
+            "⚡",
+            "✅",
+            "⭐",
+            "❌",
+            "✨",
+            "🟢",
+            "⏰",
+            "❤\u{FE0F}",
+            "☀\u{FE0F}",
+            "🀄",
+            "🈁",
+            "🇨🇦",
+        ] {
+            assert_eq!(text_width(emoji), 2, "{emoji}");
+        }
+        assert_eq!(text_width("❤ ☀ → ✓"), 7);
+        assert_eq!(clipped("a❤\u{FE0F}b", 2), "a");
+        assert_eq!(clipped("a❤\u{FE0F}b", 3), "a❤\u{FE0F}");
         assert_eq!(clipped("日本語", 5), "日本");
         assert_eq!(clipped("a🎵b", 2), "a");
         assert_eq!(clipped("e\u{301}x", 1), "e\u{301}");
