@@ -31,7 +31,7 @@ The path is relative to the plugin's directory and must be a panel-ready image: 
 
 ### Live keys
 
-For a key that updates on its own (a clock, a status light), add a second executable named `live` beside `run` and bind the key with `deck:live` in place of `deck:plugin`. The controller starts `live` when the key's page is shown and stops it when the page changes or reloads. `live` prints `image` lines whenever it likes; each press of the key arrives on its standard input as the line `press`. It must exit when its input closes, which is how it learns the controller has gone. A live plugin runs for as long as its page is visible, so its memory and CPU are its own: sleep between updates, do not spin.
+For a key that updates on its own (a clock, a status light), add a second executable named `live` beside `run` and bind the key with `deck:live` in place of `deck:plugin`. The controller starts `live` when the key's page is shown and stops it when the page changes or reloads. `live` prints `image` lines whenever it likes; each press of the key arrives on its standard input as the line `press`. When the page changes or reloads, the controller kills `live` together with every process it started (its process group), so helpers cannot be left behind. It must also exit when its input closes, which is how it learns the controller itself has gone. Only lines starting with `image` matter on standard output; anything else, however long, is ignored, but redirect a tool's bulky output to `/dev/null` anyway. A live plugin runs for as long as its page is visible, so its memory and CPU are its own: sleep between updates, do not spin.
 
 ## Install the key-authoring skill
 

@@ -12,6 +12,9 @@ pub fn child_layout(s: &str) -> bool {
 }
 
 pub const SOURCE_ID: &str = ".elgato-profile-id";
+// Which Elgato page or folder a layout came from, so a later sync can match it
+// even after pages are reordered or a different page becomes the root.
+pub const PAGE_ID: &str = ".elgato-page-id";
 pub const MARKER: &str = ".deck-profile";
 pub const REPORT: &str = "MIGRATION.txt";
 pub const UNSUPPORTED: &str = "UNSUPPORTED (inactive)";

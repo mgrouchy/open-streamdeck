@@ -2,7 +2,7 @@
 # Example live key: draw the time once a minute. Bind with deck:live, then clock.
 # sips renders a small SVG to the panel format: 72x72 JPEG rotated 180 degrees.
 draw() {
-    now=$(/bin/date +%H:%M)
+    now=$1
     /bin/cat > face.svg <<SVG
 <svg xmlns="http://www.w3.org/2000/svg" width="144" height="144">
 <rect width="144" height="144" fill="#181818"/>
@@ -15,10 +15,14 @@ SVG
 }
 (
     while :; do
-        draw
-        /bin/sleep $((60 - $(/bin/date +%S | /usr/bin/sed 's/^0//')))
+        # One reading gives both the face and the wait, so they cannot disagree.
+        stamp=$(/bin/date '+%H:%M %S')
+        draw "${stamp% *}"
+        seconds=${stamp#* }
+        /bin/sleep $((60 - ${seconds#0}))
     done
 ) &
-# The controller closes our input when the page changes or it exits.
+# Our input closes when the controller exits. On a page change the controller
+# stops this script and everything it started, so no cleanup is needed for that.
 while read -r line; do :; done
 kill $!

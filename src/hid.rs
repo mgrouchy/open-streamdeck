@@ -56,6 +56,8 @@ struct Feed {
     generation: u32,
     output: ChildStdout,
     pending: Vec<u8>,
+    // The rest of an oversized line is still arriving and must be skipped.
+    overflow: bool,
     source: Ref,
 }
 
@@ -64,14 +66,23 @@ extern "C" fn plugin_output(context: Ref) {
     let mut chunk = [0; 1024];
     let count = feed.output.read(&mut chunk).unwrap_or(0);
     feed.pending.extend_from_slice(&chunk[..count]);
-    // A plugin that never ends a line, or has exited, is no longer read.
-    if count == 0 || feed.pending.len() > 4096 {
+    if count == 0 {
         return unsafe { dispatch_source_cancel(feed.source) };
     }
     let Some(end) = feed.pending.iter().rposition(|b| *b == b'\n') else {
+        // Unrelated output, such as a tool's long reply, is discarded and never
+        // closes the pipe: that would kill the plugin mid-action.
+        if feed.pending.len() > 4096 {
+            feed.pending.clear();
+            feed.overflow = true;
+        }
         return;
     };
-    let lines: Vec<u8> = feed.pending.drain(..=end).collect();
+    let mut lines: Vec<u8> = feed.pending.drain(..=end).collect();
+    if std::mem::take(&mut feed.overflow) {
+        let tail = lines.iter().position(|b| *b == b'\n').unwrap_or(end);
+        lines.drain(..=tail);
+    }
     // Only the newest complete line matters; older faces were never shown.
     let ctl = unsafe { &mut *feed.controller };
     if let Some(line) = String::from_utf8_lossy(&lines).lines().next_back()
@@ -111,6 +122,7 @@ impl Controller {
                     generation,
                     output,
                     pending: Vec::new(),
+                    overflow: false,
                     source,
                 }));
                 dispatch_set_context(source, feed.cast());
@@ -125,10 +137,25 @@ impl Controller {
 extern "C" fn reload(context: Ref) {
     let ctl = unsafe { &mut *context.cast::<Controller>() };
     if let Some(profile) = &mut ctl.profile {
-        let changed = profile.reload();
-        ctl.repaint(changed);
-        ctl.attach();
-        eprintln!("Reloaded the active page");
+        match profile.reload() {
+            Ok(changed) => {
+                ctl.repaint(changed);
+                ctl.attach();
+                eprintln!("Reloaded the active page");
+            }
+            Err(e) => eprintln!("reload failed, keeping the page as it was: {e}"),
+        }
+    }
+}
+
+extern "C" fn observed(_: i32) {}
+
+// Stop a live plugin together with anything it started in its process group.
+pub fn kill_group(leader: u32) {
+    if let Ok(leader) = i32::try_from(leader)
+        && leader > 1
+    {
+        unsafe { kill(-leader, 9) };
     }
 }
 
@@ -148,7 +175,9 @@ fn reload_on_hangup(context: Ref) {
         dispatch_set_context(source, context);
         dispatch_source_set_event_handler_f(source, reload);
         dispatch_resume(source);
-        signal(SIGHUP as i32, 1); // SIG_IGN; the source still observes it.
+        // A handler, unlike SIG_IGN, is not inherited by the actions and plugins we
+        // start; the source still observes the signal.
+        signal(SIGHUP as i32, observed as *const () as usize);
     }
 }
 

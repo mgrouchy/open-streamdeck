@@ -196,13 +196,30 @@ pub fn doctor(profile: Option<&Path>) -> Result<(), String> {
         );
     }
     let home = home()?;
-    let running = quiet(
-        "/bin/launchctl",
-        &["print", &format!("{}/{LABEL}", gui_domain()?)],
-    );
+    // launchctl print succeeds for any loaded job, including one that has exited.
+    let job = Command::new("/bin/launchctl")
+        .args(["print", &format!("{}/{LABEL}", gui_domain()?)])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains("state = running"));
+    match job {
+        Some(false) => say(
+            false,
+            "background controller was started but has exited; the reason is at the end of the log"
+                .into(),
+        ),
+        _ => println!(
+            "    background controller {}",
+            if job.is_some() {
+                "running"
+            } else {
+                "not started"
+            }
+        ),
+    }
     println!(
-        "    background controller {}; start at login {}",
-        if running { "running" } else { "not running" },
+        "    start at login {}",
         if login_path(&home).is_file() {
             "enabled"
         } else {

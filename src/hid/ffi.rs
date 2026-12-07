@@ -71,6 +71,7 @@ unsafe extern "C" {
     pub(super) fn dispatch_source_set_event_handler_f(source: Ref, handler: extern "C" fn(Ref));
     pub(super) fn dispatch_resume(object: Ref);
     pub(super) fn signal(signal: i32, handler: usize) -> usize;
+    pub(super) fn kill(pid: i32, signal: i32) -> i32;
 }
 
 #[link(name = "IOKit", kind = "framework")]

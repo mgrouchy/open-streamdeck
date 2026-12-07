@@ -2,7 +2,7 @@
 
 ## Import an existing Elgato MK.2 profile
 
-Use the separate one-shot importer with an unpacked ProfilesV3 `.sdProfile` directory. No deck access is needed, and Elgato can stay running while you import: the importer works from a private copy of the manifests, so a concurrent rewrite cannot produce a mixed layout. For example, set `SOURCE` to the desired bundle under `~/Library/Application Support/com.elgato.StreamDeck/ProfilesV3/`:
+Use the separate importer with an unpacked ProfilesV3 `.sdProfile` directory. No deck access is needed, and Elgato can stay running while you import: the importer works from a private copy of the manifests, so a concurrent rewrite cannot produce a mixed layout. For example, set `SOURCE` to the desired bundle under `~/Library/Application Support/com.elgato.StreamDeck/ProfilesV3/`:
 
 ```sh
 import-profile "$SOURCE" imported-deck
@@ -12,7 +12,7 @@ open-streamdeck check imported-deck
 
 Transparent icon sources are composited onto a dark background before JPEG conversion; non-square art is letterboxed, not stretched. A generated symbol that cannot be rendered leaves the key blank and is noted in the report. Earlier imports may have baked a white symbol and its background into a solid white JPEG. Reimport from the original `.sdProfile` into a new directory to recover those pixels; changing terminal renderers alone cannot recover them.
 
-The destination must be new; missing parent directories, such as the library on a new machine, are created. The source is read-only. The current listed page becomes the root layout (otherwise the first page). Other pages and reachable folders use `page-NN/` and `folder-NN/`. Read `MIGRATION.txt` for **every populated slot**, including inactive actions. **Next Page, Previous Page, Go to Page, Open Folder, and Back** now change both physical key images and bindings, not just the editor selection. Reimport to a **new** directory to upgrade an older conversion; existing profiles are never rewritten.
+The destination must be new; missing parent directories, such as the library on a new machine, are created. The source is read-only. The current listed page becomes the root layout (otherwise the first page). Other pages and reachable folders use `page-NN/` and `folder-NN/`. Read `MIGRATION.txt` for **every populated slot**, including inactive actions. **Next Page, Previous Page, Go to Page, Open Folder, and Back** now change both physical key images and bindings, not just the editor selection. A plain import never rewrites an existing profile; only [`sync`](#keep-designing-in-elgatos-app) replaces one, and it keeps the previous copy.
 
 | Source action | Native behavior |
 | --- | --- |
@@ -42,12 +42,15 @@ import-profile sync "$HOME/Library/Application Support/open-streamdeck/Work"
 open-streamdeck daemon start "$HOME/Library/Application Support/open-streamdeck/Work"
 ```
 
-`sync` imports the Elgato profile again and replaces the converted one in place. It finds the source from the profile's `.elgato-profile-id`; pass the `.sdProfile` directory as a second argument to name it yourself. If the background controller is already running, it is reloaded.
+`sync` imports the Elgato profile again and replaces the converted one in place. It finds the source from the profile's `.elgato-profile-id`; pass the `.sdProfile` directory as a second argument to name it yourself. A source that is not the profile's own is refused. Sync does not signal a running controller: if one is running, stop and start it afterwards so it opens the new root page.
 
 - **Elgato wins** for every key the importer can translate. A change you made to such a key in `deck-builder` is replaced.
-- **Your own bindings are kept** on slots that are provably unchanged: an inactive plugin key that is still the same Elgato key with the same settings, and a slot that is empty in Elgato. The key's icon comes along.
-- **Nothing is lost.** The profile as it was before the sync is in `.before-sync` inside it (one generation), and the end of `MIGRATION.txt` lists what was kept or replaced.
-- A layout that no longer exists in Elgato is not carried over, and a key you moved to another slot with the editor is treated as a new key on an empty slot.
+- **Pages are matched by their Elgato identity**, not by directory name, so reordering pages or leaving a different page open in Elgato does not move your bindings to another page. A page binding you made is retargeted when its page's directory name changes.
+- **Your own bindings are kept** on slots that are provably unchanged: an inactive plugin key that is still the same Elgato key with the same settings (a plugin update alone does not count as a change), and a slot that is empty in Elgato. The key's icon comes along. Layouts you created yourself come along when Elgato has not taken their name.
+- **The previous profile is kept** in `.before-sync` inside the new one, and the end of `MIGRATION.txt` lists what was kept, replaced or left behind. Only one generation is kept: check that list before you sync again, because the next sync replaces the backup.
+- Not carried: keys on a page you deleted in Elgato, bindings that led to such a page, and an icon you changed on a key Elgato can translate. A key you moved to another slot with the editor is treated as a new key on an empty slot. A profile imported by an earlier version has no page identities yet, so on its first sync a page keeps your bindings only if none of its Elgato keys changed, and inactive keys are compared by plugin action alone.
+
+If a sync is interrupted, run it again: it puts the profile back first and starts over.
 
 ## Keys that use Elgato plugins
 
@@ -59,4 +62,4 @@ The intended fix is a small native plugin per key, which a coding agent can writ
 2. Ask, for example: "In my Work profile, key 02 was Elgato's My IP plugin. Write a plugin that does the same and bind it." The skill reads `MIGRATION.txt` and `02.source.json`, writes the plugin under `~/Library/Application Support/open-streamdeck/plugins/`, and binds the key with `deck:plugin` or `deck:live`.
 3. Run `open-streamdeck check PROFILE`, then `open-streamdeck daemon reload`.
 
-Limits to expect: the result is a new program that imitates what the key did, not the original plugin, so it only does what you asked for; anything that needs an account (Slack, Discord, smart-home hubs) needs your own token or a macOS Shortcut; and plugins are code that runs as you, so read what the agent wrote. A later `sync` keeps these bindings as long as the Elgato key is unchanged. See [Plugins and the agent skill](plugins.md).
+Limits to expect: the result is a new program that imitates what the key did, not the original plugin, so it only does what you asked for; anything that needs an account (Slack, Discord, smart-home hubs) needs your own token or a macOS Shortcut; and plugins are code that runs as you, so read what the agent wrote. A later `sync` keeps these bindings as long as the Elgato key and its settings are unchanged. See [Plugins and the agent skill](plugins.md).

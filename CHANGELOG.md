@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- `import-profile sync PROFILE` re-imports an Elgato profile in place, keeps hand-made bindings on unchanged slots, and reloads the controller.
+- `import-profile sync PROFILE` re-imports an Elgato profile in place and keeps hand-made bindings on unchanged slots, matching pages by their Elgato identity.
+- Live plugins run in their own process group and are stopped together with anything they started; previously a helper left running by `live` (as in the `clock` example) outlived every page change.
+- Actions and plugins no longer inherit an ignored SIGHUP. A plugin's long non-`image` output no longer closes its pipe.
+- `doctor` distinguishes a controller that exited from one that is running; a failed `daemon reload` is logged as a failure.
 
 ## 0.1.0 (2026-12-07)
 

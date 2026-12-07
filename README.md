@@ -36,11 +36,11 @@ Binaries you build yourself are signed ad hoc, so **every rebuild or update make
 
 ## Security
 
-A profile is code. Every `.action` file and every plugin runs with your user account's full permissions when its key is pressed, so only use profiles and plugins you wrote or have read. Before sharing a converted profile, delete its `NN.source.json` files: they hold the original plugin settings and can contain tokens. Shared profiles also contain the author's file paths and audio device names, so import from the original `.sdProfile` on your own Mac where you can.
+A profile is code. Every `.action` file and every plugin runs with your user account's full permissions when its key is pressed, so only use profiles and plugins you wrote or have read. Before sharing a converted profile, delete its `NN.source.json` files and its hidden `.before-sync` directory (the previous copy kept by `import-profile sync`): they hold the original plugin settings and can contain tokens. Shared profiles also contain the author's file paths and audio device names, so import from the original `.sdProfile` on your own Mac where you can.
 
 ## Install once, run from anywhere
 
-With Rust and Cargo installed on macOS, run this from the checkout. It installs the controller (`open-streamdeck`), offline editor (`deck-builder`), one-time Elgato importer (`import-profile`), and the on-demand helpers (`deck-audio` for CoreAudio, `deck-key` for key chords) together:
+With Rust and Cargo installed on macOS, run this from the checkout. It installs the controller (`open-streamdeck`), offline editor (`deck-builder`), Elgato importer (`import-profile`), and the on-demand helpers (`deck-audio` for CoreAudio, `deck-key` for key chords) together:
 
 ```sh
 cargo install --path . --locked --offline

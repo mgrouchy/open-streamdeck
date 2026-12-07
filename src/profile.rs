@@ -204,7 +204,10 @@ impl Active {
         let mut matches = Vec::new();
         for entry in fs::read_dir(library).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            // Hidden directories are work in progress, such as an interrupted sync.
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                || entry.file_name().as_encoded_bytes().starts_with(b".")
+            {
                 continue;
             }
             let marker = entry.path().join(open_streamdeck::layout::SOURCE_ID);
@@ -256,16 +259,10 @@ impl Active {
     }
 
     // Re-read the active page after an edit; a broken page keeps the old one.
-    pub fn reload(&mut self) -> u16 {
+    pub fn reload(&mut self) -> Result<u16, String> {
         let target = self.current.clone();
-        match self.load_page(&target) {
-            Ok(()) if !self.blank => self.changed,
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("reload: {e}");
-                0
-            }
-        }
+        self.load_page(&target)?;
+        Ok(if self.blank { 0 } else { self.changed })
     }
 
     pub fn music_state(&mut self, playing: bool) -> u16 {
@@ -306,8 +303,12 @@ impl Active {
             [cmd] if cmd == "deck:blank" => self.toggle_blank(),
             [cmd, id] if cmd == "deck:profile" => {
                 let target = self.sibling(id)?;
-                self.load_page(&target)?;
-                self.root = target.clone();
+                // Live keys start during the load and must see the new profile.
+                let previous = std::mem::replace(&mut self.root, target.clone());
+                if let Err(e) = self.load_page(&target) {
+                    self.root = previous;
+                    return Err(e);
+                }
                 self.current = target;
                 self.parents.clear();
             }
@@ -423,6 +424,10 @@ impl Key {
         if self.plugin().is_some() {
             command.stdout(Stdio::piped());
         }
+        if live {
+            // Its own group, so stopping it also stops helpers it left running.
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
         #[cfg(debug_assertions)]
         let started = std::time::Instant::now();
         let output = match command.spawn() {
@@ -455,6 +460,7 @@ impl Key {
         if let Some(child) = &mut self.worker
             && child.stdin.take().is_some()
         {
+            crate::hid::kill_group(child.id());
             let _ = child.kill();
             let _ = child.wait();
             self.worker = None;
@@ -620,7 +626,7 @@ mod tests {
             fs::read_to_string(plugin.join("out")).unwrap(),
             format!("two words|3|{}", profile.display())
         );
-        let live = "#!/bin/sh\necho 'image face.jpg'\nwhile read line; do echo \"$line\" >> presses; done\n";
+        let live = "#!/bin/sh\n/bin/sleep 300 &\necho $! > helper\necho 'image face.jpg'\nwhile read line; do echo \"$line\" >> presses; done\n";
         fs::write(plugin.join("live"), live).unwrap();
         fs::set_permissions(
             plugin.join("live"),
@@ -657,7 +663,19 @@ mod tests {
             fs::read_to_string(plugin.join("presses")).unwrap(),
             "press\n"
         );
-        p.reload();
+        // Reloading stops the live plugin along with the helper it left running.
+        let alive = |file: &str| {
+            Command::new("/bin/kill")
+                .args(["-0", fs::read_to_string(plugin.join(file)).unwrap().trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        fs::copy(plugin.join("helper"), plugin.join("first")).unwrap();
+        assert!(alive("first"));
+        p.reload().unwrap();
+        assert!(!alive("first"));
         assert_eq!(p.take_outputs().len(), 1);
         assert_eq!(p.plugin_line(slot, generation, &line), 0);
         drop(p);

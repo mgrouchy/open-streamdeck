@@ -613,6 +613,10 @@ fn convert(source: &Path, dest: &Path) -> io::Result<String> {
         if layout != "." {
             fs::create_dir(&output)?;
         }
+        fs::write(
+            output.join(open_streamdeck::layout::PAGE_ID),
+            format!("{id}\n"),
+        )?;
         writeln!(report.text, "\nPage {} -> {layout}", nav.index + 1).unwrap();
         let mut occupied = [false; 15];
         import_page(
@@ -706,24 +710,11 @@ fn import(source: &Path, dest: &Path) -> io::Result<String> {
     result
 }
 
-// Ask a running background controller to show the synced page. None running is fine.
-fn reload() {
-    let reloaded = env::current_exe().is_ok_and(|exe| {
-        Command::new(exe.with_file_name("open-streamdeck"))
-            .args(["daemon", "reload"])
-            .output()
-            .is_ok_and(|out| out.status.success())
-    });
-    if reloaded {
-        eprintln!("Reloaded the running controller.");
-    }
-}
-
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [mode, profile, source @ ..] if mode == "sync" && source.len() <= 1 => {
-            sync::sync(Path::new(profile), source.first().map(Path::new)).inspect(|_| reload())
+            sync::sync(Path::new(profile), source.first().map(Path::new))
         }
         [source, dest] => import(Path::new(source), Path::new(dest)),
         _ => {
