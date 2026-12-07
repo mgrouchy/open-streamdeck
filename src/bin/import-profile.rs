@@ -1,5 +1,7 @@
 #[path = "import-profile/builtins.rs"]
 mod builtins;
+#[path = "import-profile/sync.rs"]
+mod sync;
 
 use std::{
     collections::BTreeMap,
@@ -704,13 +706,34 @@ fn import(source: &Path, dest: &Path) -> io::Result<String> {
     result
 }
 
+// Ask a running background controller to show the synced page. None running is fine.
+fn reload() {
+    let reloaded = env::current_exe().is_ok_and(|exe| {
+        Command::new(exe.with_file_name("open-streamdeck"))
+            .args(["daemon", "reload"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    });
+    if reloaded {
+        eprintln!("Reloaded the running controller.");
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let [source, dest] = args.as_slice() else {
-        eprintln!("usage: import-profile SOURCE.sdProfile NEW_DIRECTORY");
-        return ExitCode::FAILURE;
+    let result = match args.as_slice() {
+        [mode, profile, source @ ..] if mode == "sync" && source.len() <= 1 => {
+            sync::sync(Path::new(profile), source.first().map(Path::new)).inspect(|_| reload())
+        }
+        [source, dest] => import(Path::new(source), Path::new(dest)),
+        _ => {
+            eprintln!(
+                "usage: import-profile SOURCE.sdProfile NEW_DIRECTORY\n       import-profile sync IMPORTED_PROFILE [SOURCE.sdProfile]"
+            );
+            return ExitCode::FAILURE;
+        }
     };
-    match import(Path::new(source), Path::new(dest)) {
+    match result {
         Ok(report) => {
             print!("{report}");
             ExitCode::SUCCESS

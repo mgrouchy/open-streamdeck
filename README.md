@@ -16,7 +16,7 @@ This is an unofficial project. It is not affiliated with or endorsed by Elgato o
 
 ## What it does not do
 
-- **No Elgato plugins.** Imported plugin keys are kept as inactive placeholders with their settings; a few common ones are translated. You can write [your own plugins](docs/plugins.md#write-your-own-plugin).
+- **No Elgato plugins.** Plugins from Elgato's Marketplace do not run here. If you design in Elgato's app, a key that uses one arrives as an inactive placeholder with its settings kept; only a few common plugins are translated. To make such a key work, [have your coding agent build a small native plugin for it](docs/importing.md#keys-that-use-elgato-plugins), or write [your own](docs/plugins.md#write-your-own-plugin).
 - **No brightness control or backlight sleep.** Sleep blanks the key faces but the backlight stays on.
 - **No dials, touch strips, multi-actions, or automatic profile switching by app.**
 - **Tested on one machine and one deck.** Expect rough edges and please report them.
@@ -62,7 +62,7 @@ To start automatically, see [Start at login](docs/running.md#start-at-login). To
 
 - [Running the controller](docs/running.md): try it without installing, background mode, start at login, reload.
 - [The profile editor](docs/editor.md): `deck-builder` keys, mouse, picker and Run Shortcut.
-- [Importing an Elgato profile](docs/importing.md): what is converted, what stays inactive.
+- [Importing an Elgato profile](docs/importing.md): what is converted, what stays inactive, and `sync` for designing in Elgato's app.
 - [Profile file format](docs/profile-format.md): action files, bindings and images.
 - [Plugins and the agent skill](docs/plugins.md): write a plugin, draw on a key, live keys.
 - [Troubleshooting](docs/troubleshooting.md): `open-streamdeck doctor`, common errors, a hardware checklist.

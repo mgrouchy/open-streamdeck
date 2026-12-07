@@ -30,3 +30,33 @@ The destination must be new; missing parent directories, such as the library on 
 **Apple Music play/pause:** The controller listens for macOS Music playback notifications. While Music is playing it shows a Pause symbol on each visible imported play/pause key; Paused or Stopped restores the profile’s original image. This also follows playback changes made outside the deck. On startup the saved image stays visible until Music sends its first state notification. No polling, Automation query, profile edit, or reimport is needed. The offline editor still previews the saved image.
 
 Custom artwork wins on import. When Elgato supplied an icon at runtime, the importer can use static Music assets or generate a page, folder, sleep, or audio symbol. **Not full Elgato parity:** switching another physical device or rotating through an implicit profile list, automatic app-focus changes, multi-actions, arbitrary plugin behavior, clipboard text/paste, and live indicators such as My IP are not implemented. Unsupported settings stay inactive and appear in `MIGRATION.txt`. Each inactive key's original definition, including its plugin settings, is kept beside it as `NN.source.json` so a later mapping does not need a reimport. That file is private to you (mode 600) and may hold plugin credentials: remove these files before sharing a converted profile. The controller and editor ignore them. Profile import never executes a configured command, changes audio, or claims the device.
+
+## Keep designing in Elgato's app
+
+Elgato's app and this controller cannot hold the deck at the same time, but you can take turns: design there, run here. While this controller is running, Elgato's app cannot open the deck and drops it from its device list, so stop the controller first.
+
+```sh
+open-streamdeck daemon stop        # free the deck for Elgato's app
+# design in Elgato's app, then quit it from its menu-bar icon
+import-profile sync "$HOME/Library/Application Support/open-streamdeck/Work"
+open-streamdeck daemon start "$HOME/Library/Application Support/open-streamdeck/Work"
+```
+
+`sync` imports the Elgato profile again and replaces the converted one in place. It finds the source from the profile's `.elgato-profile-id`; pass the `.sdProfile` directory as a second argument to name it yourself. If the background controller is already running, it is reloaded.
+
+- **Elgato wins** for every key the importer can translate. A change you made to such a key in `deck-builder` is replaced.
+- **Your own bindings are kept** on slots that are provably unchanged: an inactive plugin key that is still the same Elgato key with the same settings, and a slot that is empty in Elgato. The key's icon comes along.
+- **Nothing is lost.** The profile as it was before the sync is in `.before-sync` inside it (one generation), and the end of `MIGRATION.txt` lists what was kept or replaced.
+- A layout that no longer exists in Elgato is not carried over, and a key you moved to another slot with the editor is treated as a new key on an empty slot.
+
+## Keys that use Elgato plugins
+
+Plugins from Elgato's Marketplace are not run by this controller, so a key that uses one imports as inactive: it shows its icon and does nothing. `MIGRATION.txt` marks it `UNSUPPORTED (inactive)` and `NN.source.json` keeps the plugin's original settings.
+
+The intended fix is a small native plugin per key, which a coding agent can write for you:
+
+1. Install the skill: `./tools/install-skill all` (Claude Code, Codex or Pi).
+2. Ask, for example: "In my Work profile, key 02 was Elgato's My IP plugin. Write a plugin that does the same and bind it." The skill reads `MIGRATION.txt` and `02.source.json`, writes the plugin under `~/Library/Application Support/open-streamdeck/plugins/`, and binds the key with `deck:plugin` or `deck:live`.
+3. Run `open-streamdeck check PROFILE`, then `open-streamdeck daemon reload`.
+
+Limits to expect: the result is a new program that imitates what the key did, not the original plugin, so it only does what you asked for; anything that needs an account (Slack, Discord, smart-home hubs) needs your own token or a macOS Shortcut; and plugins are code that runs as you, so read what the agent wrote. A later `sync` keeps these bindings as long as the Elgato key is unchanged. See [Plugins and the agent skill](plugins.md).

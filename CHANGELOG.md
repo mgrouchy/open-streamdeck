@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `import-profile sync PROFILE` re-imports an Elgato profile in place, keeps hand-made bindings on unchanged slots, and reloads the controller.
+
 ## 0.1.0 (2026-12-07)
 
 First public release.
