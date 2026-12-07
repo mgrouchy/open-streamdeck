@@ -46,7 +46,9 @@ fn migrates_current_and_other_pages_without_overwriting() {
             .unwrap()
             .status
     };
-    let dest = root.join("out");
+    let dest = root.join("new library/out");
+    assert!(!import(&source.join("Profiles/inside")).success());
+    assert!(!source.join("Profiles/inside").exists());
     assert!(import(&dest).success());
     assert!(dest.join("page-01").is_dir());
     assert_eq!(

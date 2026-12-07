@@ -12,7 +12,7 @@ open-streamdeck check imported-deck
 
 Transparent icon sources are composited onto a dark background before JPEG conversion; non-square art is letterboxed, not stretched. A generated symbol that cannot be rendered leaves the key blank and is noted in the report. Earlier imports may have baked a white symbol and its background into a solid white JPEG. Reimport from the original `.sdProfile` into a new directory to recover those pixels; changing terminal renderers alone cannot recover them.
 
-The destination must be new and its parent must exist. The source is read-only. The current listed page becomes the root layout (otherwise the first page). Other pages and reachable folders use `page-NN/` and `folder-NN/`. Read `MIGRATION.txt` for **every populated slot**, including inactive actions. **Next Page, Previous Page, Go to Page, Open Folder, and Back** now change both physical key images and bindings, not just the editor selection. Reimport to a **new** directory to upgrade an older conversion; existing profiles are never rewritten.
+The destination must be new; missing parent directories, such as the library on a new machine, are created. The source is read-only. The current listed page becomes the root layout (otherwise the first page). Other pages and reachable folders use `page-NN/` and `folder-NN/`. Read `MIGRATION.txt` for **every populated slot**, including inactive actions. **Next Page, Previous Page, Go to Page, Open Folder, and Back** now change both physical key images and bindings, not just the editor selection. Reimport to a **new** directory to upgrade an older conversion; existing profiles are never rewritten.
 
 | Source action | Native behavior |
 | --- | --- |

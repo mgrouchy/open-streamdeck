@@ -656,11 +656,27 @@ fn convert(source: &Path, dest: &Path) -> io::Result<String> {
 
 fn import(source: &Path, dest: &Path) -> io::Result<String> {
     let source = source.canonicalize()?;
-    let parent = dest
+    // On a new machine the library does not exist yet. Resolve the nearest existing
+    // ancestor so the checks below also cover the directories about to be created.
+    let wanted = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
+        .unwrap_or(Path::new("."));
+    let mut existing = wanted;
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        missing.push(
+            existing.file_name().ok_or_else(|| {
+                io::Error::other(format!("no such directory: {}", wanted.display()))
+            })?,
+        );
+        existing = existing
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+    }
+    let mut parent = existing.canonicalize()?;
+    parent.extend(missing.iter().rev());
     if parent.starts_with(&source)
         || parent
             .ancestors()
@@ -670,6 +686,10 @@ fn import(source: &Path, dest: &Path) -> io::Result<String> {
             "destination must be outside Elgato profiles",
         ));
     }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&parent)?;
     // Claim a new private directory, never merge into a user's existing files.
     fs::DirBuilder::new().mode(0o700).create(dest)?;
     let result = convert(&source, dest);
