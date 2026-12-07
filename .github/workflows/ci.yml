@@ -16,3 +16,9 @@ jobs:
       - run: cargo build --release --locked --offline
       - run: cargo test --locked --offline
       - run: sh tests/skill.sh
+  minimum-rust:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.88 --profile minimal
+      - run: cargo +1.88 build --release --locked --offline
