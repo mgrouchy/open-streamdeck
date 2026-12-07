@@ -43,9 +43,11 @@ impl Controller {
             && let Some(p) = &self.profile
         {
             // A deck stays usable after a failed write; only unplugging removes it.
-            self.stale = self.devices.keys().fold(false, |stale, device| {
-                !display(*device, p, changed) || stale
-            });
+            // Every deck is painted, so this must not stop at the first failure.
+            self.stale = false;
+            for device in self.devices.keys() {
+                self.stale |= !display(*device, p, changed);
+            }
         }
     }
 
