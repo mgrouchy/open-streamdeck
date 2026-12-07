@@ -32,6 +32,47 @@ pub fn uuid(id: &str) -> bool {
         })
 }
 
+pub fn plugin_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+// A user plugin is its own executable in its own directory, outside every profile.
+pub fn plugin_dir(name: &str) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("OPEN_STREAMDECK_PLUGINS")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                Path::new(&home).join("Library/Application Support/open-streamdeck/plugins")
+            })
+        })?;
+    plugin_name(name).then(|| base.join(name))
+}
+
+pub const MODIFIERS: [(&str, u64); 4] = [
+    ("command", 0x10_0000),
+    ("control", 0x4_0000),
+    ("option", 0x8_0000),
+    ("shift", 0x2_0000),
+];
+
+// A macOS virtual key code and its CGEvent modifier flags.
+pub fn key_chord(code: &str, mods: &[String]) -> Option<(u16, u64)> {
+    let code = code.parse().ok().filter(|code| *code <= 127)?;
+    let mut flags = 0;
+    for name in mods {
+        let (_, flag) = MODIFIERS.iter().find(|(known, _)| known == name)?;
+        if flags & flag != 0 {
+            return None;
+        }
+        flags |= flag;
+    }
+    Some((code, flags))
+}
+
 pub fn arguments(text: &str) -> Result<Vec<String>, &'static str> {
     let args: Vec<_> = text.lines().map(str::to_owned).collect();
     let valid = match args.as_slice() {
@@ -40,6 +81,8 @@ pub fn arguments(text: &str) -> Result<Vec<String>, &'static str> {
         [cmd, id] if cmd == "deck:profile" => uuid(id),
         [cmd, folder] if cmd == "deck:folder" => numbered(folder, "folder-"),
         [cmd, rest @ ..] if cmd == "deck:audio" => crate::audio::Control::parse(rest).is_some(),
+        [cmd, name, ..] if matches!(cmd.as_str(), "deck:plugin" | "deck:live") => plugin_name(name),
+        [cmd, code, mods @ ..] if cmd == "deck:key" => key_chord(code, mods).is_some(),
         [exe, ..] => Path::new(exe).is_absolute(),
         [] => false,
     };

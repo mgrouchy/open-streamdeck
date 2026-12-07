@@ -10,13 +10,13 @@ proc see {text} {
 }
 proc click {x y} {send -- "\033\[<0;${x};${y}M\033\[<0;${x};${y}m"}
 proc equal {value expected} {if {$value ne $expected} {error "expected <$expected>, got <$value>"}}
-proc readfile {path} {set f [open $path r];set s [read $f];close $f;return $s}
+proc readfile {path} {set f [open $path r];fconfigure $f -encoding utf-8;set s [read $f];close $f;return $s}
 proc putfile {path s} {set f [open $path w];puts -nonewline $f $s;close $f}
 proc done {} {expect eof;equal [lindex [wait] 3] 0}
 if {$case eq "new"} {
     spawn $bin
     see "No profiles yet."
-    click 4 36;see "New profile name";send -- "Desk A\r"
+    click 4 39;see "New profile name";send -- "Desk A\r"
     see "s Start deck"
     click 22 10
     set patch [see "KEY  02"]
@@ -29,11 +29,11 @@ if {$case eq "new"} {
     equal [readfile $path] "/usr/bin/open\n-a\nFinder\n"
     send -- "a";see "Executable first";click 5 38;send -- "\025Notes";click 3 39;see "Saved"
     equal [readfile $path] "/usr/bin/open\n-a\nNotes\n"
-    send -- "p";see "Desk A";send -- "n";see "New profile name";send -- "Desk A\r";see "already exists";send -- "\033";see "Desk A"
-    click 5 7;see "Workspace";see "Desk A";see "q Quit"
+    send -- "p";see "Desk A";send -- "n";see "New profile name";send -- "Desk A\r";see "already exists";send -- "\033";see "● open";see "Desk A"
+    click 5 6;see "Workspace";see "Desk A";see "q Quit"
     exec /bin/stty -f $spawn_out(slave,name) rows 24 columns 80
     see "Workspace";see "Desk A";see "q Quit"
-    click 20 8;see "Key 02: /usr/bin/open | -a | Notes"
+    click 20 8;see "Key 02 · Opens the app Notes."
     send -- "q";see "\033\[?1006l";done
 } elseif {$case eq "art"} {
     set path "$lib/Artwork"
@@ -41,16 +41,135 @@ if {$case eq "new"} {
     file copy example/01.jpg "$path/01.jpg"
     set env(DECK_BUILDER_GRAPHICS) kitty
     spawn $bin edit $path
-    see "a=T,f=24,s=72,v=72";see "s Start deck"
+    see "\033\[?1002h";see "a=T,f=24,s=216,v=216";see "s Start deck"
     send -- "l";set selection [see "KEY  02"]
     if {[string first "a=T," $selection] >= 0} {error "retransmitted bitmap on navigation"}
-    send -- "p";see "a=d,d=I";see "Artwork";send -- "q";see "a=T,f=24";send -- "q";see "a=d,d=I";done
+    send -- "p";see "a=d,d=i";see "Artwork";see "a=T,f=24,s=72,v=72"
+    # Back in the grid, unchanged keys are placed again without resending pixels.
+    send -- "q";see "a=d,d=i";set back [see "s Start deck"]
+    if {[string first "a=T," $back] >= 0 || [string first "a=p," $back] < 0} {error "retransmitted unchanged bitmaps"}
+    # Ctrl-L repaints from scratch, pixels included.
+    send -- "\014";see "a=T,f=24,s=216,v=216";see "s Start deck"
+    send -- "q";see "a=d,d=I";see "\033\[?1002l";done
     set env(DECK_BUILDER_GRAPHICS) blocks
     spawn $bin edit $path
     set frame [see "s Start deck"]
     if {[string first "a=T," $frame] >= 0 || [string first "▀" $frame] < 0} {error "expected character fallback"}
-    exec kill -TERM [exp_pid];see "\033\[?2004l\033\[?1006l";see "stopped by signal"
+    exec kill -TERM [exp_pid];see "\033\[?2004l\033\[?1006l\033\[?1002l\033\[?1000l";see "stopped by signal"
     expect eof;equal [lindex [wait] 3] 1
+} elseif {$case eq "library"} {
+    foreach dir {Studio/page-03 Studio/page-02 Studio/folder-01 Alpha Zulu} {file mkdir "$lib/$dir"}
+    putfile "$lib/Studio/MIGRATION.txt" ""
+    putfile "$lib/Studio/03.action" "deck:folder\nfolder-01\n"
+    putfile "$lib/Studio/folder-01/01.action" "deck:back\n"
+    putfile "$lib/Alpha/01.action" "/usr/bin/true\n"
+    putfile "$lib/Alpha/02.action" "/usr/bin/false\n"
+    putfile "$lib/Zulu/.deck-profile" ""
+    spawn $bin
+    see "Alpha";see "Studio";see "Page 2";see "Page 3";see "Folder 1";see "· key 03";see "Zulu"
+    see "2 of 15 keys assigned";see "q Quit"
+    send -- "\033\[F";see "Zulu";see "0 of 15 keys assigned"
+    send -- "\033\[H";see "2 of 15 keys assigned"
+    send -- "j";see "Imported profile · 3 pages · 1 folder"
+    send -- "\033\[6~";see "0 of 15 keys assigned"
+    send -- "\033\[5~";see "2 of 15 keys assigned"
+    send -- "/";see "Type  Filter"
+    send -- "folder";see "2 of 6";see "Imported profile"
+    send -- "\033\[B";see "Folder, opened by key 03"
+    send -- "\r";see "Workspace";see "Studio / Folder 1";see "s Start deck"
+    send -- "p";see "6 layouts";see "● open";see "Esc  Back to editor"
+    send -- "/zz";see "No layouts match “zz”. Esc clears the filter."
+    send -- "\033";see "6 layouts";see "0 of 15 keys assigned"
+    click 5 6;set frame [see "2 of 15 keys assigned"]
+    if {[string first "Workspace" $frame] >= 0} {error "a click on another row opened it"}
+    click 5 6;see "Workspace";see "Alpha";see "q Quit"
+    send -- "q";see "\033\[?1006l";done
+} elseif {$case eq "shortcut"} {
+    set path "$lib/Scenes"
+    set action "$path/02.action"
+    file mkdir $path
+    putfile $action "/usr/bin/shortcuts\nrun\nMovie time\n"
+    spawn $bin edit $path
+    see "Movie time";see "r Shortcut";see "s Start deck"
+    equal [file exists "$env(HOME)/listed"] 0
+    send -- "l";see "Shortcut: Movie time"
+    send -- "r";see "Run Shortcut on key 02";see "3 shortcuts";see "● current";see "Already on key 02"
+    send -- "q";see "Cancelled; no changes"
+    equal [readfile $action] "/usr/bin/shortcuts\nrun\nMovie time\n"
+    click 25 38;see "Run Shortcut on key 02"
+    click 6 8;see "REPLACES";click 6 8;see "Shortcut: \u6620\u753b night";see "Saved"
+    equal [readfile $action] "/usr/bin/shortcuts\nrun\n\u6620\u753b night\n"
+    send -- "r";see "Run Shortcut";send -- "/LIGHT";see "1 of 3";send -- "\r";see "Saved"
+    equal [readfile $action] "/usr/bin/shortcuts\nrun\nLights off\n"
+    equal [readfile "$env(HOME)/listed"] "\n\n\n"
+    putfile "$env(HOME)/no-shortcuts" ""
+    send -- "r";see "No shortcuts found. Create one in the Shortcuts app";see "01: Lights off"
+    send -- "\025Night mode\r";see "Shortcut: Night mode";see "Saved"
+    equal [readfile $action] "/usr/bin/shortcuts\nrun\nNight mode\n"
+    putfile "$env(HOME)/broken-shortcuts" ""
+    send -- "r";see "Cannot list shortcuts (shortcuts are unavailable)";send -- "\033";see "Cancelled; no changes"
+    equal [readfile $action] "/usr/bin/shortcuts\nrun\nNight mode\n"
+    send -- "q";see "\033\[?1006l";done
+} elseif {$case eq "move"} {
+    set path "$lib/Moves"
+    file mkdir $path
+    putfile "$path/04.action" "/usr/bin/open\n-a\nFinder\n"
+    file copy example/01.jpg "$path/04.jpg"
+    putfile "$path/04.source.json" "{\"UUID\":\"com.example.kept\"}"
+    putfile "$path/09.action" "/usr/bin/open\n-a\nNotes\n"
+    putfile "$path/13.action" "deck:audio\noutput\nAppleUSBAudioEngine:CalDigit,Inc.:CalDigit TS4 Audio - Rear:3111400:1\nCalDigit TS4 Audio - Rear\nadjust\n4\n"
+    putfile "$path/02.source.json" "{}"
+    putfile "$path/MIGRATION.txt" "Page 1 -> .\n02 \[1,0\] UNSUPPORTED (inactive): com.nuagic.myip.action | blank icon\n"
+    proc slot {n} {
+        upvar path path
+        set found {}
+        foreach ext {action jpg source.json} {if {[file exists "$path/$n.$ext"]} {lappend found $ext}}
+        return $found
+    }
+    spawn $bin edit $path
+    see "\033\[?1002h";see "s Start deck"
+    send -- "jjll";see "Volume +4 on CalDigit TS4";see "RAW ACTION";see "AppleUSBAudioEngine"
+    send -- "kkkh";see "My IP was imported from";see "kept in 02.source.json"
+
+    # Drag 04 onto 09: both are occupied, so they swap, source settings included.
+    send -- "\033\[<0;54;8M";see "KEY  04"
+    send -- "\033\[<32;60;17M";see "release to swap with key 09 (Notes)"
+    send -- "\033\[<0;60;17m";see "Swapped keys 04 and 09"
+    equal [readfile "$path/09.action"] "/usr/bin/open\n-a\nFinder\n"
+    equal [readfile "$path/04.action"] "/usr/bin/open\n-a\nNotes\n"
+    equal [slot 09] {action jpg source.json};equal [slot 04] {action}
+    # Onto an empty key it moves.
+    send -- "\033\[<0;60;17M\033\[<32;76;17M";see "release to move it to key 10"
+    send -- "\033\[<0;76;17m";see "Moved key 09 to 10"
+    equal [slot 09] {};equal [slot 10] {action jpg source.json}
+    # A press and release on one key only selects; a second click soon after edits.
+    send -- "\033\[<0;6;8M\033\[<0;6;8m";see "KEY  01"
+    send -- "\033\[<0;6;8M";see "Executable first";send -- "\033";see "Cancelled; no changes"
+
+    send -- "u";see "Undone: Moved key 09 to 10"
+    equal [slot 10] {};equal [slot 09] {action jpg source.json}
+    send -- "u";see "Undone: Swapped keys 04 and 09"
+    equal [readfile "$path/04.action"] "/usr/bin/open\n-a\nFinder\n"
+    equal [slot 04] {action jpg source.json};equal [slot 09] {action}
+    send -- "u";see "Nothing to undo"
+
+    # The keyboard move takes the same path.
+    send -- "m";see "arrows choose a key";send -- "l";see "to move it to key 05";send -- "\033";see "Select"
+    equal [slot 05] {}
+    send -- "mj";see "↵ to swap with key 09 (Notes)";send -- "\r";see "Swapped keys 04 and 09"
+    equal [slot 09] {action jpg source.json}
+
+    # Copy and paste carry every file; pasting over a key can be undone.
+    send -- "c";see "Copied key 09 (Finder)"
+    send -- "jl\026";see "Pasted Finder onto key 15"
+    equal [slot 15] {action jpg source.json};equal [readfile "$path/15.action"] "/usr/bin/open\n-a\nFinder\n"
+    send -- "kkh\026";see "Pasted Finder onto key 04, replacing Notes. u undoes"
+    equal [readfile "$path/04.action"] "/usr/bin/open\n-a\nFinder\n";equal [slot 04] {action jpg source.json}
+    send -- "u";see "Undone: Pasted Finder onto key 04"
+    equal [readfile "$path/04.action"] "/usr/bin/open\n-a\nNotes\n";equal [slot 04] {action}
+    send -- "?";see "Workspace: keys and mouse";see "Double-click";send -- "x";see "s Start deck"
+    send -- "q";see "\033\[?1002l";done
+    equal [glob -nocomplain -directory $path .deck-builder-*] {}
 } else {
     set path "$lib/Broken"
     file mkdir $path
@@ -61,16 +180,16 @@ if {$case eq "new"} {
     spawn $bin
     see "Broken";send -- "\r";see "plugin.test"
     send -- "lll";see "healthy";send -- "s";see "Start blocked: repair or remove invalid data on key 03"
-    send -- "a";see "relative";send -- "\025\033\[200~/bin/echo\rpasted\033\[201~\023";see "Saved"
+    send -- "a";see "relative";send -- "\025\033\[200~/bin/echo\rpasted\033\[201~\023";see "Saved key 03; its icon still needs repair"
     equal [readfile "$path/03.action"] "/bin/echo\npasted\nkeep me\n"
-    send -- "s";see "Start blocked:";send -- "d";see "Type action or icon";send -- "icon\r";see "Saved"
+    send -- "s";see "Start blocked:";send -- "d";see "Type action or icon";send -- "icon\r";see "Removed the icon from key 03"
     equal [file exists "$path/03.jpg"] 0
     send -- "s";see "Type run";send -- "\033";see "Start cancelled";equal [file exists "$env(HOME)/launched"] 0
     send -- "s";see "Type run"
     putfile "$path/05.action" "external edit\n"
     send -- "run\r";see "Start blocked: repair or remove invalid data on key 05"
     equal [file exists "$env(HOME)/launched"] 0
-    send -- "d";see "Type action or icon";send -- "action\r";see "Saved"
+    send -- "d";see "Type action or icon";send -- "action\r";see "Removed the action from key 05"
     putfile "$env(HOME)/reject" ""
     send -- "s";see "Type run";send -- "run\r";see "Start blocked: page-02.action: unreachable page"
     equal [file exists "$env(HOME)/launched"] 0
@@ -83,7 +202,7 @@ if {$case eq "new"} {
 
     file delete "$env(HOME)/launched"
     spawn $bin edit $path
-    see "s Start deck";click 78 38;see "daemon (background)"
+    see "s Start deck";click 45 39;see "daemon (background)"
     send -- "enable\r";see "Type run or daemon, or cancel"
     equal [file exists "$env(HOME)/launched"] 0
     send -- "\025daemon\r";see "\033\[?1006l";done

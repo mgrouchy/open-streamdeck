@@ -1,0 +1,32 @@
+# Importing an Elgato profile
+
+## Import an existing Elgato MK.2 profile
+
+Use the separate one-shot importer with an unpacked ProfilesV3 `.sdProfile` directory. No deck access is needed, and Elgato can stay running while you import: the importer works from a private copy of the manifests, so a concurrent rewrite cannot produce a mixed layout. For example, set `SOURCE` to the desired bundle under `~/Library/Application Support/com.elgato.StreamDeck/ProfilesV3/`:
+
+```sh
+import-profile "$SOURCE" imported-deck
+deck-builder edit imported-deck
+open-streamdeck check imported-deck
+```
+
+Transparent icon sources are composited onto a dark background before JPEG conversion; non-square art is letterboxed, not stretched. A generated symbol that cannot be rendered leaves the key blank and is noted in the report. Earlier imports may have baked a white symbol and its background into a solid white JPEG. Reimport from the original `.sdProfile` into a new directory to recover those pixels; changing terminal renderers alone cannot recover them.
+
+The destination must be new and its parent must exist. The source is read-only. The current listed page becomes the root layout (otherwise the first page). Other pages and reachable folders use `page-NN/` and `folder-NN/`. Read `MIGRATION.txt` for **every populated slot**, including inactive actions. **Next Page, Previous Page, Go to Page, Open Folder, and Back** now change both physical key images and bindings, not just the editor selection. Reimport to a **new** directory to upgrade an older conversion; existing profiles are never rewritten.
+
+| Source action | Native behavior |
+| --- | --- |
+| Previous, next, Go to Page | Resolve against the ordered page list, not UUID sort order. Go to Page uses the manifest's one-based index. |
+| Folder, parent folder | Resolve `Settings.ProfileUUID` inside the bundle; remember the caller for nested Back. |
+| Switch Profile | An explicit same-device profile UUID resolves to its uniquely matching imported sibling. Import both native profiles into the same library. A missing or duplicate match leaves the current layout active and logs why. |
+| Pin to pages | Fill unoccupied positions from `Pages.Default` on listed pages. An explicit local key wins. |
+| Deck sleep (local) | Blank the key faces. The first new press wakes the deck without executing its binding. Does not put the Mac to sleep. |
+| Hotkey, Apple Music | A single macOS key chord becomes a native `deck:key` binding posted by the `deck-key` helper (about 20 ms, against about 400 ms for `osascript`). The controller must be allowed under Privacy & Security > Accessibility; the first press asks. Play/pause, previous, next, and shuffle use Music scripting, which may need Automation permission. |
+| Open, Website | Open a single supported absolute path or an explicit HTTP(S) URL in the default browser. `MIGRATION.txt` states what each such key launches; review it before running a bundle you did not author. Never evaluate the source as shell code. |
+| Keynote plugin | Play/Stop, Next, Previous, First and Last Slide use the same Keynote scripting commands as the plugin's own script, without its wrap-around at the first and last slide. Needs Automation permission for Keynote. |
+| Soundboard: Play Audio | Play the saved absolute file once with `afplay` at the saved volume. Fades and stop modes are dropped. |
+| Volume Controller | Adjust by the saved signed percentage step or toggle mute on the saved input/output device. Match CoreAudio UID first, otherwise require a unique compatible name and direction. Devices without a master control are changed on each writable channel. Never substitute the default mic or speaker. No meter or hold-repeat. |
+
+**Apple Music play/pause:** The controller listens for macOS Music playback notifications. While Music is playing it shows a Pause symbol on each visible imported play/pause key; Paused or Stopped restores the profile’s original image. This also follows playback changes made outside the deck. On startup the saved image stays visible until Music sends its first state notification. No polling, Automation query, profile edit, or reimport is needed. The offline editor still previews the saved image.
+
+Custom artwork wins on import. When Elgato supplied an icon at runtime, the importer can use static Music assets or generate a page, folder, sleep, or audio symbol. **Not full Elgato parity:** switching another physical device or rotating through an implicit profile list, automatic app-focus changes, multi-actions, arbitrary plugin behavior, clipboard text/paste, and live indicators such as My IP are not implemented. Unsupported settings stay inactive and appear in `MIGRATION.txt`. Each inactive key's original definition, including its plugin settings, is kept beside it as `NN.source.json` so a later mapping does not need a reimport. That file is private to you (mode 600) and may hold plugin credentials: remove these files before sharing a converted profile. The controller and editor ignore them. Profile import never executes a configured command, changes audio, or claims the device.

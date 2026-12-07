@@ -1,0 +1,9 @@
+#!/bin/sh
+# Example plugin: each press flips a state file and shows or restores the key's face.
+if [ -e state ]; then
+    /bin/rm state
+    echo image
+else
+    : > state
+    echo 'image on.jpg'
+fi

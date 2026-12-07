@@ -1,6 +1,69 @@
 use super::Manifest;
 
+// The Keynote plugin's own Action.scpt commands, one literal script line per argument.
+fn keynote(id: &str) -> Option<String> {
+    let jump = |slide| {
+        format!(
+            "tell application \"Keynote\" to tell front document to set the current slide to the {slide} slide whose skipped is false"
+        )
+    };
+    let lines = match id.strip_prefix("com.elgato.keynote.")? {
+        "next" => vec!["tell application \"Keynote\" to show next".to_owned()],
+        "prev" => vec!["tell application \"Keynote\" to show previous".to_owned()],
+        "first" => vec![jump("first")],
+        "last" => vec![jump("last")],
+        "play" => [
+            "tell application \"Keynote\"",
+            "activate",
+            "if playing then",
+            "stop the front document",
+            "else",
+            "start the front document",
+            "end if",
+            "end tell",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        _ => return None,
+    };
+    let mut text = String::from("/usr/bin/osascript\n");
+    for line in lines {
+        text += &format!("-e\n{line}\n");
+    }
+    Some(text)
+}
+
+// Soundboard: play the saved file once at the saved volume. Fades and stop modes are dropped.
+fn sound(page: &Manifest, key: &str) -> Option<String> {
+    let path = page.field(&format!("{key}.Settings.path"), "string")?;
+    let volume: u8 = page
+        .field(&format!("{key}.Settings.volume"), "integer")?
+        .parse()
+        .ok()
+        .filter(|v| *v <= 100)?;
+    if !path.starts_with('/') || path.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!(
+        "/usr/bin/afplay\n-v\n{}.{:02}\n{path}\n",
+        volume / 100,
+        volume % 100
+    ))
+}
+
+pub(super) const LAUNCHERS: [&str; 3] = [
+    "com.elgato.streamdeck.system.open",
+    "com.elgato.streamdeck.system.website",
+    "com.elgato.streamdeck.soundboard.playaudio",
+];
+
 pub(super) fn definition(page: &Manifest, key: &str, id: &str) -> Option<String> {
+    if id == "com.elgato.streamdeck.soundboard.playaudio" {
+        return sound(page, key);
+    }
+    if let Some(script) = keynote(id) {
+        return Some(script);
+    }
     if !matches!(
         id,
         "com.elgato.streamdeck.system.open" | "com.elgato.streamdeck.system.website"
@@ -93,6 +156,48 @@ mod tests {
         let mut file = fs::File::create_new(&path).unwrap();
         file.write_all(json.as_bytes()).unwrap();
         Manifest::at(path)
+    }
+
+    #[test]
+    fn keynote_and_soundboard_become_literal_commands_and_unmapped_keys_keep_their_source() {
+        let page = fixture(
+            "plugins",
+            r#"{
+            "sound":{"Settings":{"path":"/tmp/dun dun.mp3","volume":50,"actionType":1}},
+            "loud":{"Settings":{"path":"/tmp/a.mp3","volume":100}},
+            "relative":{"Settings":{"path":"a.mp3","volume":50}},
+            "plugin":{"UUID":"com.example.plugin","Settings":{"token":"secret","n":3}}
+        }"#,
+        );
+        let id = "com.elgato.streamdeck.soundboard.playaudio";
+        assert_eq!(
+            definition(&page, "sound", id).unwrap(),
+            "/usr/bin/afplay\n-v\n0.50\n/tmp/dun dun.mp3\n"
+        );
+        assert!(definition(&page, "loud", id).unwrap().contains("\n1.00\n"));
+        assert_eq!(definition(&page, "relative", id), None);
+        for action in ["play", "next", "prev", "first", "last"] {
+            let text = definition(&page, "sound", &format!("com.elgato.keynote.{action}")).unwrap();
+            let args = open_streamdeck::layout::arguments(&text).unwrap();
+            assert_eq!(args[0], "/usr/bin/osascript");
+            assert!(
+                args[1..]
+                    .chunks(2)
+                    .all(|pair| pair[0] == "-e" && pair.len() == 2)
+            );
+        }
+        assert_eq!(definition(&page, "sound", "com.elgato.keynote.quit"), None);
+        let kept = page.file.with_extension("source.json");
+        page.keep_source("plugin", &kept);
+        let text = fs::read_to_string(&kept).unwrap();
+        assert!(text.contains("com.example.plugin") && text.contains("secret"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(kept).unwrap();
+        fs::remove_file(page.file).unwrap();
     }
 
     #[test]

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Example plugin: run a macOS Shortcut by name, for HomeKit scenes, Focus modes and more.
+# Bind with deck:plugin, shortcut, then the shortcut's name.
+[ "$#" -eq 1 ] || { echo 'usage: shortcut NAME' >&2; exit 2; }
+exec /usr/bin/shortcuts run "$1"

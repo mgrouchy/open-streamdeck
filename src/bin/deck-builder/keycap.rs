@@ -1,18 +1,15 @@
-use super::{model::Key, preview::Preview};
+use super::{
+    model::Key,
+    preview::{Preview, Rgb, mix},
+};
 use open_streamdeck::layout::SIDE;
 
-type Rgb = [u8; 3];
 type Point = (f32, f32);
 
 // The keybed behind the rounded corners must match theme::BED.
 const BED: Rgb = [34, 35, 43];
 
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    let t = t.clamp(0., 1.);
-    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
-}
-
-// Signed distances in panel pixels; the one-pixel transition antialiases edges.
+// Signed distances in panel pixels, whatever the output scale.
 fn rounded((x, y): Point, inset: f32, r: f32) -> f32 {
     let half = SIDE as f32 / 2.;
     let dx = (x - half).abs() - (half - inset - r);
@@ -46,6 +43,7 @@ enum Legend {
     Plus,
     Warning,
     Unmapped,
+    Live,
 }
 impl Legend {
     fn for_key(key: &Key) -> Self {
@@ -61,6 +59,7 @@ impl Legend {
             Some("com.elgato.streamdeck.page.previous") => Self::Back,
             Some(_) => Self::Unmapped,
             None if key.args.is_empty() => Self::Plus,
+            None if key.args[0] == "deck:live" => Self::Live,
             None => Self::Command,
         }
     }
@@ -122,12 +121,20 @@ impl Legend {
                 p,
                 &[(36., 26.), (46., 36.), (36., 46.), (26., 36.), (36., 26.)],
             ),
+            Self::Live => circle(p, (36., 36.), 3.)
+                .min(circle(p, (36., 36.), 9.).abs() - 1.2)
+                .min(if (x - 36.).abs() > 9. {
+                    circle(p, (36., 36.), 14.).abs() - 1.2
+                } else {
+                    99.
+                }),
         }
     }
 }
 
-// A chrome layer for the editor only. Zoom shows the actual unframed panel JPEG.
-pub fn render(key: &Key) -> Preview {
+// A chrome layer for the editor only, `scale` output pixels per panel pixel.
+// Zoom shows the actual unframed panel JPEG.
+pub fn render(key: &Key, scale: usize) -> Preview {
     let legend = Legend::for_key(key);
     let (top, bottom, ink) = if key.invalid() {
         ([62, 39, 48], [33, 27, 34], [250, 155, 170])
@@ -138,24 +145,25 @@ pub fn render(key: &Key) -> Preview {
     } else {
         ([62, 62, 81], [41, 41, 55], [204, 198, 248])
     };
-    Preview::paint(|x, y| {
-        let p = (x as f32 + 0.5, y as f32 + 0.5);
+    let s = scale as f32;
+    // Coverage of a shape at signed distance d: edges blend over one output pixel.
+    let inside = |d: f32| 0.5 - d * s;
+    // The icon fills the face inset 4 panel pixels on each side.
+    let icon_at = |v: f32| (v - 4.) * SIDE as f32 / (SIDE - 8) as f32;
+    Preview::paint(SIDE * scale, |x, y| {
+        let p = ((x as f32 + 0.5) / s, (y as f32 + 0.5) / s);
         let t = p.1 / SIDE as f32;
         let rim = mix([91, 93, 109], [15, 16, 21], t);
-        let base = mix(BED, [14, 15, 20], 0.5 - rounded(p, 0., 10.));
-        let edge = mix(base, rim, 0.5 - rounded((p.0, p.1 + 1.), 1.5, 9.));
+        let base = mix(BED, [14, 15, 20], inside(rounded(p, 0., 10.)));
+        let edge = mix(base, rim, inside(rounded((p.0, p.1 + 1.), 1.5, 9.)));
         let mut face = mix(top, bottom, t);
         if let Some(icon) = &key.icon {
-            let coord = |v: usize| v.saturating_sub(4).min(63) * SIDE / 64;
-            face = mix(
-                face,
-                icon.pixels()[coord(y) * SIDE + coord(x)],
-                0.5 - rounded(p, 4., 7.),
-            );
+            let pixel = icon.bilinear(icon_at(p.0), icon_at(p.1));
+            face = mix(face, pixel, inside(rounded(p, 4., 7.)));
         } else {
-            face = mix(face, ink, 0.5 - legend.distance(p))
+            face = mix(face, ink, inside(legend.distance(p)))
         }
-        mix(edge, face, 0.5 - rounded(p, 3., 8.))
+        mix(edge, face, inside(rounded(p, 3., 8.)))
     })
 }
 
@@ -164,8 +172,33 @@ mod tests {
     use super::*;
     #[test]
     fn cap_has_transparent_looking_corners_and_a_quiet_empty_face() {
-        let p = render(&Key::default());
+        let p = render(&Key::default(), 1);
         assert_eq!(p.pixels()[0], BED);
         assert_ne!(p.pixels()[SIDE * 36 + 36], p.pixels()[SIDE * 30 + 30]);
+    }
+
+    #[test]
+    fn scaled_caps_keep_one_pixel_edges_and_smooth_icons() {
+        let mut key = Key::default();
+        let stripes = |x: usize, _| if x < SIDE / 2 { [0; 3] } else { [240; 3] };
+        key.icon = Some(std::rc::Rc::new(Preview::paint(SIDE, stripes)));
+        let cap = render(&key, 3);
+        let side = SIDE * 3;
+        assert_eq!(cap.side(), side);
+        assert_eq!(cap.pixels()[0], BED);
+        let row: Vec<u8> = cap.pixels()[side * side / 2..][..side]
+            .iter()
+            .map(|p| p[0])
+            .collect();
+        // Bilinear filtering turns the icon's hard edge into a ramp of several
+        // output pixels; nearest-neighbour would jump from 0 to 240 in one.
+        let middle = &row[side / 2 - 6..side / 2 + 6];
+        let steps = middle.iter().filter(|&&v| v > 10 && v < 230).count();
+        assert!(steps >= 2, "{middle:?}");
+        // Edges are antialiased at the output resolution: the cap's outline at
+        // 3x blends over one pixel, so the row only changes in a few places.
+        let rim: Vec<_> = cap.pixels()[side * side / 2..][..12].to_vec();
+        let blended = rim.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(blended <= 3, "{rim:?}");
     }
 }

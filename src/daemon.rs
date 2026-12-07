@@ -8,7 +8,7 @@ use std::{
 };
 
 const LABEL: &str = "local.open-streamdeck.controller";
-pub const USAGE: &str = "open-streamdeck daemon start PROFILE | daemon enable PROFILE | daemon status | daemon stop | daemon disable";
+pub const USAGE: &str = "open-streamdeck daemon start PROFILE | daemon enable PROFILE | daemon status | daemon reload | daemon stop | daemon disable";
 const HEADER: &str =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- Managed by open-streamdeck -->";
 
@@ -156,6 +156,103 @@ pub fn trim_log() {
     }
 }
 
+// A read-only report for first-run problems. Nothing here opens the deck or changes state.
+pub fn doctor(profile: Option<&Path>) -> Result<(), String> {
+    let mut problems = 0;
+    let mut say = |ok: bool, text: String| {
+        problems += usize::from(!ok);
+        println!("{} {text}", if ok { "ok  " } else { "FIX " });
+    };
+    let decks = crate::hid::present();
+    say(
+        decks > 0,
+        format!("{decks} Stream Deck MK.2 (0fd9:0080) attached"),
+    );
+    let quiet = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    let elgato = quiet("/usr/bin/pgrep", &["-x", "Stream Deck"]);
+    say(
+        !elgato,
+        if elgato {
+            "Elgato's Stream Deck app is running; quit it from its menu-bar icon".into()
+        } else {
+            "Elgato's Stream Deck app is not running".into()
+        },
+    );
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    for helper in ["deck-builder", "import-profile", "deck-audio", "deck-key"] {
+        let found = exe.with_file_name(helper).is_file();
+        say(
+            found,
+            format!(
+                "{helper} {} beside {}",
+                if found { "installed" } else { "missing" },
+                exe.display()
+            ),
+        );
+    }
+    let home = home()?;
+    let running = quiet(
+        "/bin/launchctl",
+        &["print", &format!("{}/{LABEL}", gui_domain()?)],
+    );
+    println!(
+        "    background controller {}; start at login {}",
+        if running { "running" } else { "not running" },
+        if login_path(&home).is_file() {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    let log = home.join("Library/Logs/open-streamdeck/controller.log");
+    let recent = fs::read_to_string(&log).unwrap_or_default();
+    // Only the current controller run counts; older refusals may already be fixed.
+    let denied = recent
+        .lines()
+        .rev()
+        .take_while(|line| !line.starts_with("Waiting for MK.2"))
+        .any(|line| line.contains("not allowed to send key"));
+    say(
+        !denied,
+        if denied {
+            "hotkey keys were refused: allow open-streamdeck under Privacy & Security > Accessibility, then restart the controller".into()
+        } else {
+            format!("no permission refusals in {}", log.display())
+        },
+    );
+    let plugins = open_streamdeck::layout::plugin_dir("x")
+        .and_then(|dir| fs::read_dir(dir.parent()?).ok())
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| open_streamdeck::layout::plugin_name(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    println!(
+        "    plugins installed: {}",
+        if plugins.is_empty() { "none" } else { &plugins }
+    );
+    if let Some(dir) = profile {
+        match profile::check(dir) {
+            Ok(pages) => say(true, format!("profile valid, {pages} page(s) reachable")),
+            Err(e) => say(false, e),
+        }
+    }
+    if problems == 0 {
+        Ok(())
+    } else {
+        Err(format!("{problems} item(s) need attention"))
+    }
+}
+
 fn home() -> Result<PathBuf, String> {
     env::var_os("HOME")
         .map(PathBuf::from)
@@ -167,6 +264,9 @@ pub fn run(args: &[std::ffi::OsString]) -> Result<(), String> {
     let target = format!("{domain}/{LABEL}");
     match args {
         [cmd] if cmd == "status" => launchctl("print", &target, None).map_err(|e| e.to_string()),
+        [cmd] if cmd == "reload" => {
+            launchctl("kill", "SIGHUP", Some(Path::new(&target))).map_err(|e| e.to_string())
+        }
         [cmd] if cmd == "stop" => launchctl("bootout", &target, None).map_err(|e| e.to_string()),
         [cmd] if cmd == "disable" => {
             disable_login(&home()?).map_err(|e| e.to_string())?;

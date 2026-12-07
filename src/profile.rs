@@ -1,9 +1,11 @@
-use open_streamdeck::layout::{KEYS, MUSIC_TOGGLE, REPORT, arguments, child_layout, valid_jpeg};
+use open_streamdeck::layout::{
+    KEYS, MUSIC_TOGGLE, REPORT, arguments, child_layout, plugin_dir, valid_jpeg,
+};
 use std::{
     fs, io,
+    io::Write as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
+    process::{Child, ChildStdout, Command, Stdio},
 };
 
 const BLANK: &[u8] = include_bytes!("../example/blank.jpg");
@@ -11,8 +13,9 @@ const MUSIC_PAUSE: &[u8] = include_bytes!("../assets/music-pause.jpg");
 
 pub struct Key {
     action: Option<Vec<String>>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: Option<Child>,
     icon: Option<Vec<u8>>,
+    drawn: Option<Vec<u8>>,
 }
 
 fn optional<T>(result: io::Result<T>, path: &Path) -> Result<Option<T>, String> {
@@ -45,6 +48,7 @@ pub fn load(directory: &Path) -> Result<Vec<Key>, String> {
             Ok(Key {
                 action,
                 icon,
+                drawn: None,
                 worker: None,
             })
         })
@@ -75,13 +79,21 @@ pub fn check(directory: &Path) -> Result<usize, String> {
     while let Some(page) = pages.get(next).cloned() {
         next += 1;
         for (i, key) in load(&page)?.iter().enumerate() {
+            let slot = page.join(format!("{:02}.action", i + 1));
+            if let Some((name, entry)) = key.plugin()
+                && !plugin_dir(name).is_some_and(|dir| dir.join(entry).is_file())
+            {
+                return Err(format!(
+                    "{}: plugin {name} is not installed (expected plugins/{name}/{entry})",
+                    slot.display()
+                ));
+            }
             let Some([cmd, target]) = key.action.as_deref() else {
                 continue;
             };
             if !matches!(cmd.as_str(), "deck:page" | "deck:folder") {
                 continue;
             }
-            let slot = page.join(format!("{:02}.action", i + 1));
             let dir = root
                 .join(target)
                 .canonicalize()
@@ -105,24 +117,86 @@ pub struct Active {
     current: PathBuf,
     parents: Vec<PathBuf>,
     keys: Vec<Key>,
+    orphans: Vec<Key>,
     blank: bool,
     playing: bool,
+    generation: u32,
+    outputs: Vec<Output>,
     pub changed: u16,
 }
+
+// A plugin's stdout, tagged with its key and the page generation that started it.
+pub type Output = (usize, u32, ChildStdout);
 
 impl Active {
     pub fn new(dir: &Path, keys: Vec<Key>) -> Result<Self, String> {
         let dir = dir.canonicalize().map_err(|e| e.to_string())?;
         let root = family_root(&dir).to_owned();
-        Ok(Self {
+        let mut active = Self {
             root,
             current: dir,
             parents: Vec::new(),
             keys,
+            orphans: Vec::new(),
             blank: false,
             playing: false,
+            generation: 0,
+            outputs: Vec::new(),
             changed: 0,
-        })
+        };
+        active.start_live();
+        Ok(active)
+    }
+
+    fn start_live(&mut self) {
+        for (i, key) in self.keys.iter_mut().enumerate() {
+            if key.plugin().is_some_and(|(_, entry)| entry == "live")
+                && let Some(output) = key.start(&self.root, i)
+            {
+                self.outputs.push((i, self.generation, output));
+            }
+        }
+    }
+
+    pub fn take_outputs(&mut self) -> Vec<Output> {
+        std::mem::take(&mut self.outputs)
+    }
+
+    // One stdout line from a plugin: "image PATH" draws a 72x72 panel JPEG on its key,
+    // "image" alone restores the saved face. Output from an earlier page is ignored.
+    pub fn plugin_line(&mut self, slot: usize, generation: u32, line: &str) -> u16 {
+        if generation != self.generation {
+            return 0;
+        }
+        let key = &mut self.keys[slot];
+        let Some((name, _)) = key.plugin() else {
+            return 0;
+        };
+        let drawn = match line.strip_prefix("image").map(str::trim) {
+            Some("") => None,
+            Some(path) => {
+                let Some(file) = plugin_dir(name).map(|dir| dir.join(path)) else {
+                    return 0;
+                };
+                match fs::read(&file) {
+                    Ok(bytes) if valid_jpeg(&bytes) => Some(bytes),
+                    Ok(_) => {
+                        eprintln!("plugin {name}: {} is not a 72x72 JPEG", file.display());
+                        return 0;
+                    }
+                    Err(e) => {
+                        eprintln!("plugin {name}: {}: {e}", file.display());
+                        return 0;
+                    }
+                }
+            }
+            None => return 0,
+        };
+        if key.drawn == drawn {
+            return 0;
+        }
+        key.drawn = drawn;
+        if self.blank { 0 } else { 1 << slot }
     }
 
     fn sibling(&self, id: &str) -> Result<PathBuf, String> {
@@ -153,17 +227,23 @@ impl Active {
 
     fn load_page(&mut self, target: &Path) -> Result<(), String> {
         let mut next = load(target)?;
+        self.generation += 1;
+        self.outputs.clear();
         self.changed = 0;
         for (i, (a, b)) in self.keys.iter_mut().zip(&mut next).enumerate() {
             if a.artwork(self.playing) != b.artwork(self.playing) {
                 self.changed |= 1 << i;
             }
             // The same binding stays single-flight across a page change.
-            if a.action == b.action {
+            a.stop();
+            if a.action == b.action && a.plugin().is_none_or(|(_, entry)| entry == "run") {
                 b.worker = a.worker.take();
             }
         }
-        self.keys = next;
+        let old = std::mem::replace(&mut self.keys, next);
+        self.orphans
+            .extend(old.into_iter().filter(|k| k.worker.is_some()));
+        self.start_live();
         Ok(())
     }
 
@@ -172,6 +252,19 @@ impl Active {
             BLANK
         } else {
             self.keys[i].artwork(self.playing)
+        }
+    }
+
+    // Re-read the active page after an edit; a broken page keeps the old one.
+    pub fn reload(&mut self) -> u16 {
+        let target = self.current.clone();
+        match self.load_page(&target) {
+            Ok(()) if !self.blank => self.changed,
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("reload: {e}");
+                0
+            }
         }
     }
 
@@ -201,6 +294,10 @@ impl Active {
 
     // A transition consumes the remaining edges even when all faces are identical.
     pub fn press(&mut self, i: usize) -> Result<bool, String> {
+        self.orphans.retain_mut(|k| !k.reap());
+        for key in &mut self.keys {
+            key.reap();
+        }
         if self.blank {
             self.toggle_blank();
             return Ok(true);
@@ -242,7 +339,9 @@ impl Active {
                 }
             }
             _ => {
-                self.keys[i].press(&self.root);
+                if let Some(output) = self.keys[i].press(&self.root, i) {
+                    self.outputs.push((i, self.generation, output));
+                }
                 return Ok(false);
             }
         }
@@ -256,48 +355,109 @@ impl Key {
     }
 
     fn artwork(&self, playing: bool) -> &[u8] {
-        if playing && self.music_toggle() {
+        if let Some(drawn) = &self.drawn {
+            drawn
+        } else if playing && self.music_toggle() {
             MUSIC_PAUSE
         } else {
             self.icon.as_deref().unwrap_or(BLANK)
         }
     }
 
-    pub fn press(&mut self, directory: &Path) {
-        let Some(args) = &self.action else { return };
-        if self
-            .worker
-            .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
-        {
-            return;
+    fn reap(&mut self) -> bool {
+        let Some(child) = &mut self.worker else {
+            return true;
+        };
+        let name = self.action.as_deref().map_or("action", |a| a[0].as_str());
+        match child.try_wait() {
+            Ok(None) => return false,
+            Ok(Some(status)) if status.success() => (),
+            Ok(Some(status)) => eprintln!("{name}: {status}"),
+            Err(e) => eprintln!("{name}: {e}"),
         }
-        let (args, directory) = (args.clone(), directory.to_owned());
-        match thread::Builder::new().spawn(move || {
-            let exe = if args[0] == "deck:audio" {
-                match std::env::current_exe() {
-                    Ok(p) => p.with_file_name("deck-audio"),
-                    Err(e) => {
-                        eprintln!("audio helper: {e}");
-                        return;
-                    }
+        self.worker = None;
+        true
+    }
+
+    // "run" handles one press; "live" stays up while its page is shown.
+    fn plugin(&self) -> Option<(&str, &str)> {
+        match self.action.as_deref()? {
+            [cmd, name, ..] if cmd == "deck:plugin" => Some((name, "run")),
+            [cmd, name, ..] if cmd == "deck:live" => Some((name, "live")),
+            _ => None,
+        }
+    }
+
+    // No waiting thread: a finished child is reaped by a later press.
+    fn start(&mut self, directory: &Path, slot: usize) -> Option<ChildStdout> {
+        let args = self.action.as_ref()?;
+        let mut home = directory.to_owned();
+        let (exe, rest) = match (self.plugin(), args[0].strip_prefix("deck:")) {
+            (Some((name, entry)), _) => match plugin_dir(name) {
+                Some(dir) => {
+                    home = dir;
+                    (home.join(entry), &args[2..])
                 }
-            } else {
-                args[0].clone().into()
-            };
-            match Command::new(exe)
-                .args(&args[1..])
-                .current_dir(directory)
-                .stdin(Stdio::null())
-                .status()
-            {
-                Ok(status) if status.success() => (),
-                Ok(status) => eprintln!("{}: {status}", args[0]),
-                Err(e) => eprintln!("{}: {e}", args[0]),
+                None => {
+                    eprintln!("plugin {name}: no plugins directory");
+                    return None;
+                }
+            },
+            (None, Some(helper)) => match std::env::current_exe() {
+                Ok(p) => (p.with_file_name(format!("deck-{helper}")), &args[1..]),
+                Err(e) => {
+                    eprintln!("{}: {e}", args[0]);
+                    return None;
+                }
+            },
+            (None, None) => (PathBuf::from(&args[0]), &args[1..]),
+        };
+        let live = args[0] == "deck:live";
+        let mut command = Command::new(exe);
+        command
+            .args(rest)
+            .current_dir(home)
+            .env("DECK_KEY", (slot + 1).to_string())
+            .env("DECK_PROFILE", directory)
+            .stdin(if live { Stdio::piped() } else { Stdio::null() });
+        if self.plugin().is_some() {
+            command.stdout(Stdio::piped());
+        }
+        #[cfg(debug_assertions)]
+        let started = std::time::Instant::now();
+        let output = match command.spawn() {
+            Ok(mut child) => {
+                let output = child.stdout.take();
+                self.worker = Some(child);
+                output
             }
-        }) {
-            Ok(worker) => self.worker = Some(worker),
-            Err(e) => eprintln!("starting action: {e}"),
+            Err(e) => {
+                eprintln!("{}: {e}", args[0]);
+                None
+            }
+        };
+        #[cfg(debug_assertions)]
+        eprintln!("{}: spawned in {:?}", args[0], started.elapsed());
+        output
+    }
+
+    pub fn press(&mut self, directory: &Path, slot: usize) -> Option<ChildStdout> {
+        if !self.reap() {
+            if let Some(input) = self.worker.as_mut().and_then(|c| c.stdin.as_mut()) {
+                let _ = input.write_all(b"press\n");
+            }
+            return None;
+        }
+        self.start(directory, slot)
+    }
+
+    fn stop(&mut self) {
+        if let Some(child) = &mut self.worker
+            && child.stdin.take().is_some()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.worker = None;
         }
     }
 }
@@ -429,16 +589,101 @@ mod tests {
     }
 
     #[test]
+    fn plugin_runs_in_its_own_directory_with_the_key_and_profile() {
+        let base = std::env::temp_dir().join(format!("deck-plugins-{}", std::process::id()));
+        let plugin = base.join("plugins/mark");
+        let profile = base.join("profile");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::create_dir(&profile).unwrap();
+        let script = "#!/bin/sh\nprintf '%s|%s|%s' \"$1\" \"$DECK_KEY\" \"$DECK_PROFILE\" > out\n";
+        fs::write(plugin.join("run"), script).unwrap();
+        fs::set_permissions(
+            plugin.join("run"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        // No other test reads this variable.
+        unsafe { std::env::set_var("OPEN_STREAMDECK_PLUGINS", base.join("plugins")) };
+        fs::write(profile.join("03.action"), "deck:plugin\nmark\ntwo words\n").unwrap();
+        fs::write(profile.join("04.action"), "deck:plugin\nabsent\n").unwrap();
+        assert!(
+            check(&profile)
+                .unwrap_err()
+                .contains("plugin absent is not installed")
+        );
+        fs::remove_file(profile.join("04.action")).unwrap();
+        assert_eq!(check(&profile).unwrap(), 1);
+        let mut keys = load(&profile).unwrap();
+        keys[2].press(&profile, 2);
+        keys[2].worker.as_mut().unwrap().wait().unwrap();
+        assert_eq!(
+            fs::read_to_string(plugin.join("out")).unwrap(),
+            format!("two words|3|{}", profile.display())
+        );
+        let live = "#!/bin/sh\necho 'image face.jpg'\nwhile read line; do echo \"$line\" >> presses; done\n";
+        fs::write(plugin.join("live"), live).unwrap();
+        fs::set_permissions(
+            plugin.join("live"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let art = include_bytes!("../example/01.jpg");
+        fs::write(plugin.join("face.jpg"), art).unwrap();
+        fs::write(plugin.join("big.jpg"), [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+        fs::write(profile.join("05.action"), "deck:live\nmark\n").unwrap();
+        assert_eq!(check(&profile).unwrap(), 1);
+        let mut p = Active::new(&profile, load(&profile).unwrap()).unwrap();
+        let mut outputs = p.take_outputs();
+        let (slot, generation, output) = outputs.pop().unwrap();
+        assert!(outputs.is_empty() && slot == 4);
+        let mut line = String::new();
+        io::BufRead::read_line(&mut io::BufReader::new(output), &mut line).unwrap();
+        assert_eq!(p.plugin_line(slot, generation + 1, &line), 0);
+        assert_eq!(p.plugin_line(2, generation, &line), 1 << 2);
+        assert_eq!(p.plugin_line(slot, generation, "image big.jpg"), 0);
+        assert_eq!(p.plugin_line(slot, generation, line.trim_end()), 1 << 4);
+        assert_eq!(p.plugin_line(slot, generation, &line), 0);
+        assert_eq!(p.face(4), art);
+        assert_eq!(p.plugin_line(slot, generation, "image"), 1 << 4);
+        assert_eq!(p.face(4), BLANK);
+        assert!(!p.press(4).unwrap() && p.take_outputs().is_empty());
+        for _ in 0..200 {
+            if plugin.join("presses").is_file() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read_to_string(plugin.join("presses")).unwrap(),
+            "press\n"
+        );
+        p.reload();
+        assert_eq!(p.take_outputs().len(), 1);
+        assert_eq!(p.plugin_line(slot, generation, &line), 0);
+        drop(p);
+        for bad in [
+            "deck:plugin",
+            "deck:plugin\n../x",
+            "deck:plugin\nUpper",
+            "deck:plugin\n",
+        ] {
+            assert!(arguments(bad).is_err());
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn press_runs_configured_executable() {
         let output =
             std::env::temp_dir().join(format!("open-streamdeck-test-{}", std::process::id()));
         fs::create_dir(&output).unwrap();
         fs::write(output.join("15.action"), "/usr/bin/touch\nit worked\n").unwrap();
         let mut keys = load(&output).unwrap();
-        keys[14].press(&output);
-        keys[14].worker.take().unwrap().join().unwrap();
+        keys[14].press(&output, 14);
+        keys[14].worker.as_mut().unwrap().wait().unwrap();
+        assert!(keys[14].reap() && keys[14].worker.is_none());
         assert!(output.join("it worked").is_file());
-        keys[0].press(&output);
+        keys[0].press(&output, 0);
         assert!(keys[0].worker.is_none());
         fs::remove_dir_all(output).unwrap();
     }
@@ -452,5 +697,14 @@ mod tests {
         assert!(arguments("").is_err());
         assert!(arguments("echo\nhi").is_err());
         assert!(arguments("/bin/echo\0bad").is_err());
+        assert!(arguments("deck:key\n124\ncontrol\nshift\n").is_ok());
+        for bad in [
+            "deck:key",
+            "deck:key\n200",
+            "deck:key\n4\nhyper",
+            "deck:key\n4\nshift\nshift",
+        ] {
+            assert!(arguments(bad).is_err());
+        }
     }
 }

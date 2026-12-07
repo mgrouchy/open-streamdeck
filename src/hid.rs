@@ -6,7 +6,7 @@ use crate::{
     protocol::{Buttons, image_reports},
 };
 use ffi::*;
-use std::{collections::HashMap, ptr, slice};
+use std::{collections::HashMap, io::Read, os::fd::AsRawFd, process::ChildStdout, ptr, slice};
 
 struct Controller {
     profile: Option<Active>,
@@ -46,6 +46,109 @@ impl Controller {
             let changed = profile.music_state(playing);
             self.repaint(changed);
         }
+    }
+}
+
+// One plugin's stdout, read on the main run loop only when it has data.
+struct Feed {
+    controller: *mut Controller,
+    slot: usize,
+    generation: u32,
+    output: ChildStdout,
+    pending: Vec<u8>,
+    source: Ref,
+}
+
+extern "C" fn plugin_output(context: Ref) {
+    let feed = unsafe { &mut *context.cast::<Feed>() };
+    let mut chunk = [0; 1024];
+    let count = feed.output.read(&mut chunk).unwrap_or(0);
+    feed.pending.extend_from_slice(&chunk[..count]);
+    // A plugin that never ends a line, or has exited, is no longer read.
+    if count == 0 || feed.pending.len() > 4096 {
+        return unsafe { dispatch_source_cancel(feed.source) };
+    }
+    let Some(end) = feed.pending.iter().rposition(|b| *b == b'\n') else {
+        return;
+    };
+    let lines: Vec<u8> = feed.pending.drain(..=end).collect();
+    // Only the newest complete line matters; older faces were never shown.
+    let ctl = unsafe { &mut *feed.controller };
+    if let Some(line) = String::from_utf8_lossy(&lines).lines().next_back()
+        && let Some(profile) = &mut ctl.profile
+    {
+        let changed = profile.plugin_line(feed.slot, feed.generation, line);
+        ctl.repaint(changed);
+    }
+}
+
+extern "C" fn plugin_closed(context: Ref) {
+    let feed = unsafe { Box::from_raw(context.cast::<Feed>()) };
+    unsafe { dispatch_release(feed.source) };
+}
+
+impl Controller {
+    // Watch the stdout of plugins started since the last call. Costs nothing without plugins.
+    fn attach(&mut self) {
+        let controller = &raw mut *self;
+        let Some(profile) = &mut self.profile else {
+            return;
+        };
+        for (slot, generation, output) in profile.take_outputs() {
+            unsafe {
+                let source = dispatch_source_create(
+                    &raw const _dispatch_source_type_read,
+                    output.as_raw_fd() as usize,
+                    0,
+                    &raw const _dispatch_main_q,
+                );
+                if source.is_null() {
+                    continue;
+                }
+                let feed = Box::into_raw(Box::new(Feed {
+                    controller,
+                    slot,
+                    generation,
+                    output,
+                    pending: Vec::new(),
+                    source,
+                }));
+                dispatch_set_context(source, feed.cast());
+                dispatch_source_set_event_handler_f(source, plugin_output);
+                dispatch_source_set_cancel_handler_f(source, plugin_closed);
+                dispatch_resume(source);
+            }
+        }
+    }
+}
+
+extern "C" fn reload(context: Ref) {
+    let ctl = unsafe { &mut *context.cast::<Controller>() };
+    if let Some(profile) = &mut ctl.profile {
+        let changed = profile.reload();
+        ctl.repaint(changed);
+        ctl.attach();
+        eprintln!("Reloaded the active page");
+    }
+}
+
+// SIGHUP re-reads the active page on the main run loop; nothing watches the files.
+fn reload_on_hangup(context: Ref) {
+    const SIGHUP: usize = 1;
+    unsafe {
+        let source = dispatch_source_create(
+            &raw const _dispatch_source_type_signal,
+            SIGHUP,
+            0,
+            &raw const _dispatch_main_q,
+        );
+        if source.is_null() {
+            return;
+        }
+        dispatch_set_context(source, context);
+        dispatch_source_set_event_handler_f(source, reload);
+        dispatch_resume(source);
+        signal(SIGHUP as i32, 1); // SIG_IGN; the source still observes it.
     }
 }
 
@@ -106,6 +209,7 @@ extern "C" fn input(
     if redraw && let Some(p) = &ctl.profile {
         ctl.repaint(p.changed);
     }
+    ctl.attach();
 }
 
 fn match_mk2(manager: Ref) {
@@ -126,6 +230,27 @@ fn match_mk2(manager: Ref) {
         }
         IOHIDManagerSetDeviceMatching(manager, filter);
         CFRelease(filter);
+    }
+}
+
+// Count attached decks without opening them, so it works while another program owns one.
+pub fn present() -> usize {
+    unsafe {
+        let manager = IOHIDManagerCreate(ptr::null_mut(), 0);
+        if manager.is_null() {
+            return 0;
+        }
+        match_mk2(manager);
+        let devices = IOHIDManagerCopyDevices(manager);
+        let count = if devices.is_null() {
+            0
+        } else {
+            let count = CFSetGetCount(devices);
+            CFRelease(devices);
+            count
+        };
+        CFRelease(manager);
+        count as usize
     }
 }
 
@@ -157,6 +282,10 @@ pub fn run(profile: Option<Active>) -> Result<(), String> {
             } else {
                 None
             };
+            if exclusive != 0 {
+                reload_on_hangup(context);
+                (*context.cast::<Controller>()).attach();
+            }
             eprintln!("Waiting for MK.2; Ctrl-C to stop");
             CFRunLoopRun();
         }

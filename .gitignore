@@ -1,1 +1,3 @@
 /target/
+/plugins/*/face.*
+/plugins/*/state

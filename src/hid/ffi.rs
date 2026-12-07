@@ -47,15 +47,37 @@ unsafe extern "C" {
         size: isize,
         encoding: u32,
     ) -> u8;
+    pub(super) fn CFSetGetCount(set: Ref) -> isize;
     pub(super) fn CFRunLoopGetCurrent() -> Ref;
     pub(super) fn CFRunLoopRun();
     pub(super) fn CFRelease(object: Ref);
+}
+
+// libSystem. The main dispatch queue drains on the main run loop.
+unsafe extern "C" {
+    pub(super) static _dispatch_main_q: u8;
+    pub(super) static _dispatch_source_type_signal: u8;
+    pub(super) static _dispatch_source_type_read: u8;
+    pub(super) fn dispatch_source_set_cancel_handler_f(source: Ref, handler: extern "C" fn(Ref));
+    pub(super) fn dispatch_source_cancel(source: Ref);
+    pub(super) fn dispatch_release(object: Ref);
+    pub(super) fn dispatch_source_create(
+        kind: *const u8,
+        handle: usize,
+        mask: usize,
+        queue: *const u8,
+    ) -> Ref;
+    pub(super) fn dispatch_set_context(object: Ref, context: Ref);
+    pub(super) fn dispatch_source_set_event_handler_f(source: Ref, handler: extern "C" fn(Ref));
+    pub(super) fn dispatch_resume(object: Ref);
+    pub(super) fn signal(signal: i32, handler: usize) -> usize;
 }
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     pub(super) fn IOHIDManagerCreate(allocator: Ref, options: u32) -> Ref;
     pub(super) fn IOHIDManagerSetDeviceMatching(manager: Ref, filter: Ref);
+    pub(super) fn IOHIDManagerCopyDevices(manager: Ref) -> Ref;
     pub(super) fn IOHIDManagerRegisterDeviceMatchingCallback(
         manager: Ref,
         callback: DeviceCallback,

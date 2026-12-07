@@ -85,12 +85,17 @@ fn migrates_current_and_other_pages_without_overwriting() {
         fs::read_to_string(dest.join("12.action")).unwrap(),
         "/usr/bin/osascript\n-e\ntell application \"Music\" to next track\n"
     );
-    assert!(
-        fs::read_to_string(dest.join("06.action"))
-            .unwrap()
-            .contains("123 using {control down}")
+    assert_eq!(
+        fs::read_to_string(dest.join("06.action")).unwrap(),
+        "deck:key\n123\ncontrol\n"
     );
     assert!(dest.join("12.jpg").is_file());
+    assert!(
+        fs::read_to_string(dest.join("01.source.json"))
+            .unwrap()
+            .contains("unknown")
+    );
+    assert!(!dest.join("06.source.json").exists());
     for absent in ["01.action", "01.jpg", "10.action", "16.action"] {
         assert!(!dest.join(absent).exists());
     }

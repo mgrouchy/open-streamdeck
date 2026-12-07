@@ -1,16 +1,26 @@
+mod describe;
+mod edit;
 mod form;
+mod geometry;
 mod graphics;
+mod help;
+mod inspector;
 mod keycap;
 mod library;
 mod model;
+mod picker;
 mod preview;
 mod screen;
+mod shortcut;
+mod slots;
 mod terminal;
 mod theme;
 
+use edit::{Copied, Session};
 use library::Library;
 use model::Key;
-use screen::{Grid, Pick};
+use picker::{Pick, Picker};
+use screen::{Command as Do, Grid};
 use std::{
     env, fs,
     io::{self, IsTerminal},
@@ -62,23 +72,18 @@ fn choose(
     lib: &Library,
     current: Option<&Path>,
 ) -> io::Result<Option<(PathBuf, Vec<Key>)>> {
-    let paths = lib.layouts()?;
-    let mut cursor = paths
-        .iter()
-        .position(|p| Some(p.as_path()) == current)
-        .unwrap_or(0);
-    let mut status = String::new();
+    let mut picker = Picker::new(&lib.root, lib.entries()?, current);
     loop {
-        let dir = match screen::pick(t, &lib.root, &paths, &mut cursor, &status)? {
+        let dir = match picker.pick(t)? {
             Pick::Back => return Ok(None),
-            Pick::Open(i) => paths[i].clone(),
+            Pick::Open(dir) => dir,
             Pick::New => {
                 let name = form::input(
                     t,
                     "New profile name",
                     vec![],
                     false,
-                    || screen::picker_frame(&lib.root, &paths, cursor, &status),
+                    || picker.draw(true),
                     |v| {
                         new_name(&v[0])?;
                         if lib.root.join(&v[0]).try_exists()? {
@@ -91,7 +96,7 @@ fn choose(
                 match direct_layout(&lib.root.join(&name[0]), true) {
                     Ok(dir) => dir,
                     Err(e) => {
-                        status = e.to_string();
+                        picker.status = e.to_string();
                         continue;
                     }
                 }
@@ -106,7 +111,7 @@ fn choose(
         });
         match result {
             Ok(keys) => return Ok(Some((dir, keys))),
-            Err(e) => status = format!("Cannot open: {e}"),
+            Err(e) => picker.status = format!("Cannot open: {e}"),
         }
     }
 }
@@ -136,83 +141,6 @@ fn controller_check(binary: &Path, dir: &Path) -> Result<(), String> {
         "Start blocked: {}",
         first.unwrap_or("controller check failed")
     ))
-}
-
-fn validate_nonempty(v: &[String]) -> io::Result<()> {
-    if v[0].trim().is_empty() {
-        Err(io::Error::other("Enter a value, or cancel"))
-    } else {
-        Ok(())
-    }
-}
-fn edit(
-    t: &mut Terminal,
-    command: char,
-    grid: &Grid,
-    keys: &mut [Key],
-    dir: &Path,
-    label: &Path,
-) -> io::Result<bool> {
-    let i = grid.selected;
-    let n = i + 1;
-    let key = &keys[i];
-    let (caption, fields) = match command {
-        'a' => (
-            "Executable first, then one literal argument per line",
-            key.args.clone(),
-        ),
-        'o' => (
-            "App name",
-            if key.args.len() == 3 && key.args[..2] == ["/usr/bin/open", "-a"] {
-                vec![key.args[2].clone()]
-            } else {
-                vec![]
-            },
-        ),
-        'i' => ("Path to upright image (no shell quotes)", vec![]),
-        'd' => ("Type action or icon to remove", vec![]),
-        _ => unreachable!(),
-    };
-    let title = format!("Key {n:02} | {caption}");
-    let answer = form::input(
-        t,
-        &title,
-        fields,
-        command == 'a',
-        || grid.draw(keys, label, ""),
-        |v| match command {
-            'a' => open_streamdeck::layout::arguments(&v.join("\n"))
-                .map(|_| ())
-                .map_err(io::Error::other),
-            'd' if !matches!(v[0].as_str(), "action" | "icon") => {
-                Err(io::Error::other("Choose action or icon, or cancel"))
-            }
-            _ => validate_nonempty(v),
-        },
-    )?;
-    let Some(values) = answer else {
-        return Ok(false);
-    };
-    match command {
-        'a' => keys[i].save_action(dir, n, values)?,
-        'o' => keys[i].save_action(
-            dir,
-            n,
-            vec!["/usr/bin/open".into(), "-a".into(), values[0].clone()],
-        )?,
-        'i' => {
-            let path =
-                if let (Some(s), Some(h)) = (values[0].strip_prefix("~/"), env::var_os("HOME")) {
-                    PathBuf::from(h).join(s)
-                } else {
-                    PathBuf::from(&values[0])
-                };
-            keys[i].save_icon(dir, n, &path)?
-        }
-        'd' => keys[i].remove(dir, n, &values[0])?,
-        _ => unreachable!(),
-    }
-    Ok(true)
 }
 
 fn run() -> io::Result<()> {
@@ -246,7 +174,7 @@ fn run() -> io::Result<()> {
         }
     };
     let mut t = Terminal::enter()?;
-    let (mut dir, mut keys) = if let Some(dir) = initial {
+    let (dir, keys) = if let Some(dir) = initial {
         let keys = model::load(&dir)?;
         (dir, keys)
     } else if let Some(pair) = choose(&mut t, &lib, None)? {
@@ -254,18 +182,28 @@ fn run() -> io::Result<()> {
     } else {
         return Ok(());
     };
+    let mut session = Session::new(dir, keys);
+    let mut copied: Copied = None;
     let mut grid = Grid::default();
     let mut status = String::new();
     loop {
-        let label = dir.strip_prefix(&lib.root).unwrap_or(&dir);
-        let command = grid.browse(&mut t, &keys, label, &status)?;
+        let dir = session.dir.clone();
+        let label = library::title(dir.strip_prefix(&lib.root).unwrap_or(&dir));
+        let label = label.as_str();
+        let command = match grid.browse(&mut t, &session.keys, label, &status)? {
+            Do::Move(from, to) => {
+                status = session.exchange(&mut grid, from, to);
+                continue;
+            }
+            Do::Key(c) => c,
+        };
         match command {
             'q' => return Ok(()),
             'p' => {
                 grid.invalidate();
                 match choose(&mut t, &lib, Some(&dir)) {
-                    Ok(Some(pair)) => {
-                        (dir, keys) = pair;
+                    Ok(Some((dir, keys))) => {
+                        session = Session::new(dir, keys);
                         grid = Grid::default();
                         status.clear()
                     }
@@ -274,20 +212,19 @@ fn run() -> io::Result<()> {
                 }
             }
             's' => {
-                if let Some(blocked) = start_blocked(&keys, &mut grid) {
+                if let Some(blocked) = start_blocked(&session.keys, &mut grid) {
                     status = blocked;
                     continue;
                 }
                 let title = format!(
-                    "Type run (foreground) or daemon (background). Quit Elgato first. Layout: {}",
-                    label.display()
+                    "Type run (foreground) or daemon (background). Quit Elgato first. Layout: {label}"
                 );
                 let Some(answer) = form::input(
                     &mut t,
                     &title,
                     vec![],
                     false,
-                    || grid.draw(&keys, label, ""),
+                    || grid.draw(&session.keys, label, ""),
                     |v| {
                         if matches!(v[0].as_str(), "run" | "daemon") {
                             Ok(())
@@ -304,13 +241,13 @@ fn run() -> io::Result<()> {
                 // made while the confirmation form was open.
                 grid.invalidate();
                 match model::load(&dir) {
-                    Ok(fresh) => keys = fresh,
+                    Ok(fresh) => session.keys = fresh,
                     Err(e) => {
                         status = e.to_string();
                         continue;
                     }
                 }
-                if let Some(blocked) = start_blocked(&keys, &mut grid) {
+                if let Some(blocked) = start_blocked(&session.keys, &mut grid) {
                     status = blocked;
                     continue;
                 }
@@ -320,6 +257,9 @@ fn run() -> io::Result<()> {
                     continue;
                 }
                 drop(t);
+                // exec skips destructors: remove undo and clipboard files first.
+                session = Session::new(dir.clone(), std::mem::take(&mut session.keys));
+                copied = None;
                 let mut launch = Command::new(&binary);
                 if answer[0] == "daemon" {
                     launch.args(["daemon", "start"]);
@@ -330,16 +270,7 @@ fn run() -> io::Result<()> {
                 status = format!("Cannot start {}: {err}", binary.display());
                 t = Terminal::enter()?;
             }
-            _ => {
-                status = match edit(&mut t, command, &grid, &mut keys, &dir, label) {
-                    Ok(true) => {
-                        grid.invalidate();
-                        "Saved".into()
-                    }
-                    Ok(false) => "Cancelled; no changes".into(),
-                    Err(e) => e.to_string(),
-                }
-            }
+            _ => status = session.apply(&mut t, command, &mut grid, label, &mut copied),
         }
     }
 }

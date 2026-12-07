@@ -6,8 +6,9 @@ use std::{
     env,
     ffi::OsStr,
     fmt::Write as _,
-    fs, io,
-    os::unix::fs::DirBuilderExt,
+    fs,
+    io::{self, Write as _},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode},
 };
@@ -43,6 +44,27 @@ impl Manifest {
         // plutil terminates every raw value with exactly one newline; keep any of the value's own.
         let text = String::from_utf8(out.stdout).ok()?;
         text.strip_suffix('\n').map(str::to_owned)
+    }
+
+    // Keep an unmapped key's saved definition as data for a later mapping. It may hold
+    // plugin credentials, so it is private; a value plutil cannot express as JSON is skipped.
+    fn keep_source(&self, key: &str, to: &Path) {
+        let Ok(out) = Command::new("/usr/bin/plutil")
+            .args(["-extract", key, "json", "-o", "-"])
+            .arg(&self.file)
+            .output()
+        else {
+            return;
+        };
+        if out.status.success()
+            && let Ok(mut file) = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(to)
+        {
+            let _ = file.write_all(&out.stdout);
+        }
     }
 
     fn required(&self, path: &str, kind: &str) -> io::Result<String> {
@@ -158,7 +180,7 @@ fn mapping(page: &Manifest, key: &str, id: &str, nav: &mut Navigation) -> Option
             "btn_music_shuffle",
         ),
         "com.elgato.streamdeck.system.hotkey" => {
-            return binding(format!("/usr/bin/osascript\n-e\n{}\n", hotkey(page, key)?));
+            return binding(hotkey(page, key)?);
         }
         "com.elgato.streamdeck.page.next"
         | "com.elgato.streamdeck.page.previous"
@@ -217,7 +239,10 @@ fn mapping(page: &Manifest, key: &str, id: &str, nav: &mut Navigation) -> Option
         _ => {
             let definition = builtins::definition(page, key, id)?;
             // Open and Website bindings end with the literal path or URL they launch.
-            let launches = definition.lines().last().map(str::to_owned);
+            let launches = builtins::LAUNCHERS
+                .contains(&id)
+                .then(|| definition.lines().last().map(str::to_owned))
+                .flatten();
             return Some(Mapping {
                 definition,
                 music_icon: None,
@@ -245,22 +270,18 @@ fn hotkey(page: &Manifest, key: &str) -> Option<String> {
         if !(0..=127).contains(&code) || chord.is_some() {
             return None;
         }
-        let mut mods = Vec::new();
+        let mut text = format!("deck:key\n{code}\n");
         for (name, modifier) in [
-            ("KeyCmd", "command down"),
-            ("KeyCtrl", "control down"),
-            ("KeyOption", "option down"),
-            ("KeyShift", "shift down"),
+            ("KeyCmd", "command"),
+            ("KeyCtrl", "control"),
+            ("KeyOption", "option"),
+            ("KeyShift", "shift"),
         ] {
             if field(name, "bool")? == "true" {
-                mods.push(modifier)
+                writeln!(text, "{modifier}").unwrap()
             }
         }
-        let mut script = format!("tell application \"System Events\" to key code {code}");
-        if !mods.is_empty() {
-            write!(script, " using {{{}}}", mods.join(", ")).unwrap()
-        }
-        chord = Some(script);
+        chord = Some(text);
     }
     chord
 }
@@ -360,6 +381,7 @@ fn import_page(
                 MAPPED
             } else {
                 report.inactive += 1;
+                page.keep_source(&key, &dest.join(format!("{n:02}.source.json")));
                 UNSUPPORTED
             };
             let note = if mapped.is_some() {

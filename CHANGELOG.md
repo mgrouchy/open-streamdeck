@@ -1,0 +1,17 @@
+# Changelog
+
+## 0.1.0 (2026-12-07)
+
+First public release.
+
+- Controller for the Stream Deck MK.2 (`0fd9:0080`) on macOS: static key images, one action per press, pages, folders, profile switching, sleep, reconnect, and `daemon` start, stop, reload, status and start at login.
+- Bindings: any executable with literal arguments, `deck:page`, `deck:folder`, `deck:back`, `deck:profile`, `deck:blank`, `deck:audio`, `deck:key`, `deck:plugin` and `deck:live`.
+- User plugins: one executable per plugin, run as a separate process, able to draw on their key; live plugins run while their page is shown.
+- `deck-builder`: terminal editor with mouse and keyboard, profile picker, Run Shortcut, and inline icon previews.
+- `import-profile`: converts an Elgato ProfilesV3 bundle; unmapped plugin keys keep their settings as `NN.source.json`.
+- `open-streamdeck check` and `doctor` for validation and first-run diagnosis.
+- `streamdeck-key` agent skill for adding keys and writing plugins.
+
+Known limitations: no Elgato plugin runtime, no brightness or backlight sleep, other deck models unsupported.
+
+**Profile format stability:** the files described in [docs/profile-format.md](docs/profile-format.md) are intended to stay readable by later 0.x releases. A release that must break that will say so here and explain how to convert.

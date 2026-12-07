@@ -20,10 +20,24 @@ printf '%s\n' "$#" "$@" > "$HOME/launched"
     )
     .unwrap();
     fs::set_permissions(stub, fs::Permissions::from_mode(0o700)).unwrap();
+    // Stands in for /usr/bin/shortcuts so no test reads or runs the user's shortcuts.
+    let shortcuts = temp.join("shortcuts");
+    fs::write(
+        &shortcuts,
+        r#"#!/bin/sh
+[ "$1" = list ] || exit 2
+echo >> "$HOME/listed"
+[ ! -e "$HOME/broken-shortcuts" ] || { echo 'shortcuts are unavailable' >&2; exit 1; }
+[ -e "$HOME/no-shortcuts" ] || printf '%s\n' 'Lights off' 'Movie time' '映画 night'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&shortcuts, fs::Permissions::from_mode(0o700)).unwrap();
     let out = Command::new("/usr/bin/expect")
         .args(["-f", "tests/builder.exp", case])
         .arg(&builder)
         .env("HOME", &temp)
+        .env("DECK_BUILDER_SHORTCUTS", &shortcuts)
         .output()
         .unwrap();
     fs::remove_dir_all(temp).unwrap();
@@ -42,6 +56,21 @@ fn first_run_mouse_editor_and_partial_redraw() {
 #[test]
 fn bitmap_lifecycle_and_block_fallback() {
     tty("art");
+}
+
+#[test]
+fn picker_tree_preview_filter_and_navigation() {
+    tty("library");
+}
+
+#[test]
+fn shortcut_chooser_lists_on_demand_and_falls_back_to_typing() {
+    tty("shortcut");
+}
+
+#[test]
+fn drag_keyboard_move_undo_and_paste_keep_every_slot_file() {
+    tty("move");
 }
 
 #[test]

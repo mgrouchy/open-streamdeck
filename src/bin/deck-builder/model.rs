@@ -1,4 +1,4 @@
-use super::{preview::Preview, terminal};
+use super::{describe, library::child_label, preview::Preview, shortcut, slots, terminal};
 use open_streamdeck::{
     artwork,
     layout::{KEYS, REPORT, UNSUPPORTED, arguments, valid_jpeg},
@@ -9,7 +9,7 @@ use std::{
     env,
     fs::{self, File},
     io,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
@@ -23,14 +23,16 @@ pub struct Key {
     action_error: Option<String>,
     icon_error: Option<String>,
     unsupported: Option<String>,
+    // NN.source.json: the original Elgato settings kept for an inactive import.
+    pub source: bool,
 }
 
-struct Scratch(PathBuf);
+pub struct Scratch(pub PathBuf);
 
 const SCRATCH: &str = ".deck-builder-";
 
 impl Scratch {
-    fn new(dir: &Path) -> io::Result<Self> {
+    pub fn new(dir: &Path) -> io::Result<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -44,9 +46,19 @@ impl Scratch {
     }
 }
 
+// Slot files staged by an interrupted move go back to the layout first, so
+// removing a scratch directory never loses a key.
+fn discard(scratch: &Path) {
+    if let Some(dir) = scratch.parent()
+        && slots::recover(dir, scratch)
+    {
+        let _ = fs::remove_dir_all(scratch);
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        discard(&self.0)
     }
 }
 
@@ -61,14 +73,18 @@ fn sweep(entry: fs::DirEntry) {
         && terminal::process_gone(pid)
         && entry.file_type().is_ok_and(|t| t.is_dir())
     {
-        let _ = fs::remove_dir_all(entry.path());
+        discard(&entry.path())
     }
 }
 
-fn publish(dir: &Path, temp: &Path, destination: &Path) -> io::Result<()> {
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+pub fn publish(dir: &Path, temp: &Path, destination: &Path) -> io::Result<()> {
     File::open(temp)?.sync_all()?;
     fs::rename(temp, destination)?;
-    File::open(dir)?.sync_all()
+    sync_dir(dir)
 }
 
 fn preview(panel: &Path) -> io::Result<Preview> {
@@ -78,31 +94,28 @@ fn preview(panel: &Path) -> io::Result<Preview> {
     Preview::decode(&fs::read(bmp)?)
 }
 
-type Stamp = (SystemTime, u64);
+// Device, inode, modification time and length. Renames and hard links keep it,
+// so moving, swapping or undoing a key never reconverts its icon.
+type Stamp = (u64, u64, SystemTime, u64);
 
 thread_local! {
     // Each conversion spawns sips, so previews live for the editor's lifetime.
-    static PREVIEWS: RefCell<HashMap<PathBuf, (Stamp, Rc<Preview>)>> = RefCell::default();
+    static PREVIEWS: RefCell<HashMap<Stamp, Rc<Preview>>> = RefCell::default();
 }
 
 fn stamp(path: &Path) -> io::Result<Stamp> {
     let meta = fs::metadata(path)?;
-    Ok((meta.modified()?, meta.len()))
+    Ok((meta.dev(), meta.ino(), meta.modified()?, meta.len()))
 }
 
 // Stamped before converting, so a file changed mid-conversion is reconverted next time.
 fn cached_preview(panel: &Path) -> io::Result<Rc<Preview>> {
     let stamp = stamp(panel)?;
-    let hit = PREVIEWS.with_borrow(|p| {
-        p.get(panel)
-            .filter(|(s, _)| *s == stamp)
-            .map(|(_, icon)| icon.clone())
-    });
-    if let Some(icon) = hit {
+    if let Some(icon) = PREVIEWS.with_borrow(|p| p.get(&stamp).cloned()) {
         return Ok(icon);
     }
     let icon = Rc::new(preview(panel)?);
-    PREVIEWS.with_borrow_mut(|p| p.insert(panel.to_owned(), (stamp, icon.clone())));
+    PREVIEWS.with_borrow_mut(|p| p.insert(stamp, icon.clone()));
     Ok(icon)
 }
 
@@ -173,6 +186,11 @@ fn load_icon(path: &Path) -> io::Result<Option<Rc<Preview>>> {
 
 pub fn load(dir: &Path) -> io::Result<Vec<Key>> {
     fs::read_dir(dir)?.filter_map(Result::ok).for_each(sweep);
+    read(dir)
+}
+
+// Like load, but leaves a crashed editor's scratch directories in place.
+pub fn read(dir: &Path) -> io::Result<Vec<Key>> {
     let mut keys = Vec::with_capacity(KEYS);
     for (index, unsupported) in migration(dir).into_iter().enumerate() {
         let n = index + 1;
@@ -187,12 +205,13 @@ pub fn load(dir: &Path) -> io::Result<Vec<Key>> {
             Ok(icon) => key.icon = icon,
             Err(e) => key.icon_error = Some(e.to_string()),
         }
+        key.source = dir.join(format!("{n:02}.source.json")).is_file();
         keys.push(key);
     }
     Ok(keys)
 }
 
-fn imported_name(id: &str) -> &str {
+pub fn imported_name(id: &str) -> &str {
     match id {
         "com.elgato.streamdeck.system.sleep" => "Deck sleep",
         "com.elgato.volume-controller.output-device-control" => "Output audio",
@@ -202,6 +221,25 @@ fn imported_name(id: &str) -> &str {
         "com.nuagic.myip.action" => "My IP",
         other => other,
     }
+}
+
+// The same label for an osascript hotkey and a native deck:key chord.
+pub fn chord(code: &str, held: impl Fn(&str) -> bool) -> String {
+    let mut label: String = [
+        ("control", "⌃"),
+        ("option", "⌥"),
+        ("shift", "⇧"),
+        ("command", "⌘"),
+    ]
+    .into_iter()
+    .filter(|(modifier, _)| held(modifier))
+    .map(|(_, symbol)| symbol)
+    .collect();
+    match describe::key_symbol(code) {
+        Some(symbol) => label.push_str(symbol),
+        None => label.push_str(&format!("Key {code}")),
+    }
+    label
 }
 
 fn slot_path(dir: &Path, n: usize, extension: &str) -> io::Result<PathBuf> {
@@ -236,7 +274,15 @@ impl Key {
     }
 
     pub fn invalid(&self) -> bool {
-        self.action_error.is_some() || self.icon_error.is_some()
+        self.broken().is_some()
+    }
+
+    pub fn broken(&self) -> Option<&'static str> {
+        if self.action_error.is_some() {
+            Some("action")
+        } else {
+            self.icon_error.as_ref().map(|_| "icon")
+        }
     }
 
     pub fn missing_import(&self) -> Option<&str> {
@@ -264,18 +310,22 @@ impl Key {
             }
             .into();
         };
+        if let Some(name) = shortcut::name(&self.args) {
+            return format!("Shortcut: {name}");
+        }
         match self.args.as_slice() {
             [cmd] if cmd == "deck:blank" => "Deck sleep".into(),
             [cmd, _] if cmd == "deck:profile" => "Switch profile".into(),
             [cmd] if cmd == "deck:back" => "Back".into(),
-            [cmd, target] if cmd == "deck:page" => {
-                if target == "." {
-                    "Main page".into()
-                } else {
-                    target.replace('-', " ")
-                }
+            [cmd, name, ..] if cmd == "deck:plugin" => format!("Plugin: {name}"),
+            [cmd, name, ..] if cmd == "deck:live" => format!("Live plugin: {name}"),
+            [cmd, target] if cmd == "deck:page" && target == "." => "Main page".into(),
+            [cmd, target] if cmd == "deck:page" || cmd == "deck:folder" => {
+                child_label(target).unwrap_or_else(|| target.clone())
             }
-            [cmd, target] if cmd == "deck:folder" => target.replace('-', " "),
+            [cmd, code, mods @ ..] if cmd == "deck:key" => {
+                chord(code, |m| mods.iter().any(|x| x == m))
+            }
             [cmd, scope, _, _, op, rest @ ..] if cmd == "deck:audio" => {
                 if op == "mute" {
                     format!("Mute {scope}")
@@ -295,29 +345,11 @@ impl Key {
                     }
                     .into();
                 }
-                if let Some(chord) =
+                if let Some(keys) =
                     script.strip_prefix("tell application \"System Events\" to key code ")
                 {
-                    let (code, mods) = chord.split_once(" using ").unwrap_or((chord, ""));
-                    let mut label = String::new();
-                    for (modifier, symbol) in [
-                        ("control down", "⌃"),
-                        ("option down", "⌥"),
-                        ("shift down", "⇧"),
-                        ("command down", "⌘"),
-                    ] {
-                        if mods.contains(modifier) {
-                            label.push_str(symbol)
-                        }
-                    }
-                    label.push_str(match code {
-                        "123" => "←",
-                        "124" => "→",
-                        "125" => "↓",
-                        "126" => "↑",
-                        _ => return format!("{label}Key {code}"),
-                    });
-                    return label;
+                    let (code, mods) = keys.split_once(" using ").unwrap_or((keys, ""));
+                    return chord(code, |m| mods.contains(&format!("{m} down")));
                 }
                 "AppleScript".into()
             }
@@ -370,7 +402,7 @@ impl Key {
         // Rename keeps the stamp; taking it from the private temp file avoids racing other writers.
         let stamp = stamp(&temp)?;
         publish(dir, &temp, &destination)?;
-        PREVIEWS.with_borrow_mut(|p| p.insert(destination, (stamp, icon.clone())));
+        PREVIEWS.with_borrow_mut(|p| p.insert(stamp, icon.clone()));
         self.icon = Some(icon);
         self.icon_error = None;
         Ok(())
@@ -457,6 +489,40 @@ mod tests {
     }
 
     #[test]
+    fn native_key_chords_read_like_imported_hotkeys() {
+        let profile = Scratch::new(&env::temp_dir()).unwrap();
+        let dir = &profile.0;
+        let osascript =
+            "tell application \"System Events\" to key code 123 using {control down, command down}";
+        fs::write(dir.join("01.action"), "deck:key\n123\ncommand\ncontrol\n").unwrap();
+        fs::write(
+            dir.join("02.action"),
+            format!("/usr/bin/osascript\n-e\n{osascript}\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("03.action"), "deck:key\n0\n").unwrap();
+        fs::write(dir.join("04.action"), "deck:key\n49\nshift\noption\n").unwrap();
+        fs::write(dir.join("05.action"), "deck:key\n128\n").unwrap();
+        fs::write(dir.join("06.action"), "deck:page\npage-02\n").unwrap();
+        fs::write(dir.join("07.action"), "deck:folder\nfolder-01\n").unwrap();
+        let keys = load(dir).unwrap();
+        let captions: Vec<_> = keys[..7].iter().map(Key::caption).collect();
+        assert_eq!(
+            captions,
+            [
+                "⌃⌘←",
+                "⌃⌘←",
+                "A",
+                "⌥⇧Space",
+                "Repair key",
+                "Page 2",
+                "Folder 1"
+            ]
+        );
+        assert!(keys[..4].iter().all(|k| !k.invalid()) && keys[4].invalid());
+    }
+
+    #[test]
     fn load_sweeps_only_scratch_dirs_of_exited_editors() {
         let profile = Scratch::new(&env::temp_dir()).unwrap();
         let dir = &profile.0;
@@ -467,9 +533,12 @@ mod tests {
         let live = dir.join(format!("{SCRATCH}{}-0", std::process::id()));
         fs::create_dir(&stale).unwrap();
         fs::write(stale.join("command"), "partial").unwrap();
+        // A key staged by an interrupted move is put in place, not deleted.
+        fs::write(stale.join("01-02.action"), "/bin/true\n").unwrap();
         fs::create_dir(&live).unwrap();
-        load(dir).unwrap();
+        let keys = load(dir).unwrap();
         assert!(!stale.exists() && live.exists());
+        assert_eq!(keys[1].args, ["/bin/true"]);
     }
 
     #[test]

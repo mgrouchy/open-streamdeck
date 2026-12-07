@@ -1,10 +1,9 @@
 use super::preview::Preview;
-use open_streamdeck::layout::{KEYS, SIDE};
 use std::{
     cell::Cell,
     env,
     fmt::Write as _,
-    hash::{BuildHasher, RandomState},
+    hash::{BuildHasher, Hash, Hasher, RandomState},
     sync::OnceLock,
 };
 
@@ -34,46 +33,92 @@ pub fn enabled() -> bool {
     })
 }
 
-// The editor draws and restores the terminal on one thread. Reserve a random
-// image ID prefix to avoid clashing with unrelated graphics clients' counters.
-const _: () = assert!(KEYS <= 15);
-thread_local! { static PLACED: Cell<u16> = const { Cell::new(0) }; }
-fn image_id(slot: usize) -> u32 {
-    static PREFIX: OnceLock<u32> = OnceLock::new();
-    *PREFIX.get_or_init(|| RandomState::new().hash_one(std::process::id()) as u32 & !15)
-        | (slot as u32 + 1)
+// Pixels per panel pixel worth rendering: half blocks cannot show more than 1x.
+pub fn scale(bitmap: usize) -> usize {
+    if enabled() { bitmap } else { 1 }
 }
 
+// Image numbers: grid keys 0..15, the zoomed key 15, picker keys 16..31.
+pub const ZOOM: usize = 15;
+pub const MINI: usize = 16;
+const IMAGES: usize = 32;
+
+// The editor draws and restores the terminal on one thread. A random image ID
+// prefix avoids clashing with unrelated graphics clients' counters.
+thread_local! {
+    static PLACED: Cell<u32> = const { Cell::new(0) };
+    // Fingerprint of the bitmap the terminal holds for each image, 0 for none.
+    static SENT: Cell<[u64; IMAGES]> = const { Cell::new([0; IMAGES]) };
+}
+fn image_id(n: usize) -> u32 {
+    static PREFIX: OnceLock<u32> = OnceLock::new();
+    *PREFIX.get_or_init(|| RandomState::new().hash_one(std::process::id()) as u32 & !63)
+        | (n as u32 + 1)
+}
+
+// Removes placements but keeps transmitted data, so the next frame can reuse it.
 pub fn clear(out: &mut String) {
     let placed = PLACED.replace(0);
-    for slot in 0..KEYS {
-        if placed & (1 << slot) != 0 {
-            write!(out, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", image_id(slot)).unwrap();
+    for n in 0..IMAGES {
+        if placed & (1 << n) != 0 {
+            write!(out, "\x1b_Ga=d,d=i,i={},q=2\x1b\\", image_id(n)).unwrap();
         }
     }
 }
 
-/// Place the entire upright image at the cursor, without moving the cursor.
-/// The caller supplies a zero-based deck slot and nonzero terminal-cell extents.
-pub fn place(out: &mut String, image: &Preview, slot: usize, cols: usize, rows: usize) {
-    if enabled() && slot < KEYS && cols > 0 && rows > 0 {
-        place_kitty(out, image, slot, cols, rows);
+// The next placements transmit their pixels again.
+pub fn forget() {
+    SENT.set([0; IMAGES]);
+}
+
+// Frees every transmitted image, for exit and handoff.
+pub fn release(out: &mut String) {
+    PLACED.set(0);
+    let sent = SENT.replace([0; IMAGES]);
+    for (n, fingerprint) in sent.into_iter().enumerate() {
+        if fingerprint != 0 {
+            write!(out, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", image_id(n)).unwrap();
+        }
     }
 }
 
-fn place_kitty(out: &mut String, image: &Preview, slot: usize, cols: usize, rows: usize) {
-    PLACED.set(PLACED.get() | (1 << slot));
+fn fingerprint(image: &Preview) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    image.side().hash(&mut h);
+    image.pixels().hash(&mut h);
+    h.finish() | 1
+}
+
+/// Place the entire upright image at the cursor, without moving the cursor.
+/// The caller supplies an image number below 32 and nonzero terminal-cell extents.
+pub fn place(out: &mut String, image: &Preview, n: usize, cols: usize, rows: usize) {
+    if enabled() && n < IMAGES && cols > 0 && rows > 0 {
+        place_kitty(out, image, n, cols, rows);
+    }
+}
+
+fn place_kitty(out: &mut String, image: &Preview, n: usize, cols: usize, rows: usize) {
+    PLACED.set(PLACED.get() | (1 << n));
+    let id = image_id(n);
+    let fingerprint = fingerprint(image);
+    let mut sent = SENT.get();
+    if sent[n] == fingerprint {
+        write!(out, "\x1b_Ga=p,i={id},c={cols},r={rows},C=1,q=2\x1b\\").unwrap();
+        return;
+    }
+    sent[n] = fingerprint;
+    SENT.set(sent);
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     // Each RGB triplet is one base64 quartet; Kitty limits payloads to 4096 bytes.
     let chunks = image.pixels().chunks(1024);
     let count = chunks.len();
+    let side = image.side();
     for (i, chunk) in chunks.enumerate() {
         out.push_str("\x1b_G");
         if i == 0 {
             write!(
                 out,
-                "a=T,f=24,s={SIDE},v={SIDE},i={},c={cols},r={rows},C=1,",
-                image_id(slot)
+                "a=T,f=24,s={side},v={side},i={id},c={cols},r={rows},C=1,"
             )
             .unwrap();
         }
@@ -99,6 +144,7 @@ fn place_kitty(out: &mut String, image: &Preview, slot: usize, cols: usize, rows
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_streamdeck::layout::SIDE;
 
     #[test]
     fn detection_requires_direct_terminal_signature_or_explicit_override() {
@@ -116,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn placement_and_clear_are_quiet_cursor_stable_and_slot_scoped() {
+    fn placement_and_clear_are_quiet_cursor_stable_and_numbered() {
         let mut bmp = vec![0; 54 + SIDE * SIDE * 3];
         bmp[..2].copy_from_slice(b"BM");
         bmp[10] = 54;
@@ -160,7 +206,7 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "\x1b_Ga=d,d=I,i={},q=2\x1b\\\x1b_Ga=d,d=I,i={},q=2\x1b\\",
+                "\x1b_Ga=d,d=i,i={},q=2\x1b\\\x1b_Ga=d,d=i,i={},q=2\x1b\\",
                 image_id(0),
                 image_id(14)
             )
@@ -168,5 +214,29 @@ mod tests {
         out.clear();
         clear(&mut out);
         assert!(out.is_empty());
+
+        // Unchanged bitmaps are placed again by id; a changed one is retransmitted.
+        place_kitty(&mut out, &img, 14, 9, 4);
+        assert_eq!(
+            out,
+            format!("\x1b_Ga=p,i={},c=9,r=4,C=1,q=2\x1b\\", image_id(14))
+        );
+        out.clear();
+        let big = Preview::paint(SIDE * 3, |_, _| [9; 3]);
+        place_kitty(&mut out, &big, 14, 9, 4);
+        assert!(out.starts_with(&format!("\x1b_Ga=T,f=24,s=216,v=216,i={},", image_id(14))));
+        out.clear();
+        release(&mut out);
+        assert_eq!(
+            out,
+            format!(
+                "\x1b_Ga=d,d=I,i={},q=2\x1b\\\x1b_Ga=d,d=I,i={},q=2\x1b\\",
+                image_id(0),
+                image_id(14)
+            )
+        );
+        out.clear();
+        place_kitty(&mut out, &big, 14, 9, 4);
+        assert!(out.contains("a=T,"));
     }
 }

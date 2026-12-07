@@ -10,6 +10,9 @@ fn run() -> Result<(), String> {
     match args.as_slice() {
         [mode, rest @ ..] if mode == "daemon" => daemon::run(rest),
         [mode] if mode == "listen" => hid::run(None),
+        [mode, rest @ ..] if mode == "doctor" && rest.len() <= 1 => {
+            daemon::doctor(rest.first().map(Path::new))
+        }
         [mode, path] if mode == "run" || mode == "check" => {
             let path = Path::new(path);
             if mode == "check" {
@@ -21,7 +24,7 @@ fn run() -> Result<(), String> {
             }
         }
         _ => Err(format!(
-            "usage: open-streamdeck listen | check PROFILE | run PROFILE\n       {}",
+            "usage: open-streamdeck listen | check PROFILE | run PROFILE | doctor [PROFILE]\n       {}",
             daemon::USAGE
         )),
     }

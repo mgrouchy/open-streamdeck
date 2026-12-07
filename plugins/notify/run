@@ -1,0 +1,7 @@
+#!/bin/sh
+# Example plugin: show a notification with the pressed key and the binding's first argument.
+exec /usr/bin/osascript \
+    -e 'on run argv' \
+    -e 'display notification (item 1 of argv) with title "Deck key " & (item 2 of argv)' \
+    -e 'end run' \
+    "${1:-Hello from a plugin}" "$DECK_KEY"

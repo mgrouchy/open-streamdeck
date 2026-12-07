@@ -72,3 +72,13 @@ rm "$p/12.action"
 "$OPEN_STREAMDECK" check "$p"
 test ! -e "$scratch/executed"
 printf 'Skill installation and offline authoring: OK\n'
+# A plugin binding is validated against the installed plugin and never executed.
+export OPEN_STREAMDECK_PLUGINS="$scratch/plugins"
+reject "$add" "$p" 12 deck:plugin mark 'two words'
+mkdir -p "$OPEN_STREAMDECK_PLUGINS/mark"
+printf '#!/bin/sh\ntouch "%s/plugin-ran"\n' "$scratch" > "$OPEN_STREAMDECK_PLUGINS/mark/run"
+chmod 755 "$OPEN_STREAMDECK_PLUGINS/mark/run"
+reject "$add" "$p" 12 deck:plugin 'Bad Name'
+"$add" "$p" 12 deck:plugin mark 'two words'
+printf '%s\n' deck:plugin mark 'two words' | cmp - "$p/12.action"
+test ! -e "$scratch/plugin-ran"

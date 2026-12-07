@@ -190,6 +190,8 @@ pub fn input(
                 return Ok(None);
             }
             Event::Resize => background()?,
+            // The release of a click, or motion with a button held, changes nothing.
+            Event::Release(..) | Event::Drag(..) => (),
             Event::Paste(text) => {
                 error.clear();
                 draft.paste(&text, multi)

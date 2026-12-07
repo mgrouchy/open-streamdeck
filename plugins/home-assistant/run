@@ -1,0 +1,17 @@
+#!/bin/sh
+# Example plugin: call a Home Assistant service.
+# Bind with deck:plugin, home-assistant, then DOMAIN/SERVICE and an entity id, e.g.
+#   light/toggle
+#   light.office
+# One-time setup, so no secret is stored in a profile:
+#   security add-generic-password -s open-streamdeck-home-assistant -a url   -w http://homeassistant.local:8123
+#   security add-generic-password -s open-streamdeck-home-assistant -a token -w LONG_LIVED_TOKEN
+set -eu
+[ "$#" -eq 2 ] || { echo 'usage: home-assistant DOMAIN/SERVICE ENTITY' >&2; exit 2; }
+case $1$2 in *[!A-Za-z0-9_./]*) echo 'unexpected characters in service or entity' >&2; exit 2 ;; esac
+secret() { /usr/bin/security find-generic-password -w -s open-streamdeck-home-assistant -a "$1"; }
+url=$(secret url)
+# Pass the token on standard input so it never appears in the process list.
+printf 'header = "Authorization: Bearer %s"\n' "$(secret token)" |
+    /usr/bin/curl -fsS -m 10 -K - -H 'Content-Type: application/json' \
+        -d "{\"entity_id\":\"$2\"}" "$url/api/services/$1" >/dev/null

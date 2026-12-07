@@ -23,12 +23,18 @@ pub enum Event {
     Right,
     Home,
     End,
+    PageUp,
+    PageDown,
     Backspace,
     Delete,
     Save,
     ClearLine,
     Interrupt,
+    Ctrl(char),
     Click(usize, usize),
+    // Motion with the button held, then its release; xterm button-event tracking.
+    Drag(usize, usize),
+    Release(usize, usize),
     Resize,
     Other,
 }
@@ -60,6 +66,8 @@ const SIG_IGN: usize = 1;
 const ESRCH: i32 = 3;
 // _IOR('t', 104, struct winsize): rows, columns, pixel width, pixel height.
 const TIOCGWINSZ: usize = 0x40087468;
+// _IOR('f', 127, int): bytes waiting to be read.
+const FIONREAD: usize = 0x4004667f;
 // Long enough for a terminal's escape sequence to arrive, short enough to feel immediate.
 const ESC_WAIT: Timespec = Timespec {
     sec: 0,
@@ -124,8 +132,8 @@ fn restore() -> io::Result<()> {
         return Ok(());
     }
     let mut restore = String::new();
-    super::graphics::clear(&mut restore);
-    restore.push_str("\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l");
+    super::graphics::release(&mut restore);
+    restore.push_str("\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l");
     let out = output(&restore);
     if let Some(original) = ORIGINAL.get() {
         stty(&[original])?;
@@ -191,7 +199,7 @@ impl Terminal {
     pub fn resume(&mut self) -> io::Result<()> {
         ACTIVE.store(true, Ordering::SeqCst);
         stty(&["raw", "-echo"])?;
-        output("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h")
+        output("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h")
     }
     fn wait(&self, timeout: Option<&Timespec>) -> io::Result<Option<Kevent>> {
         let mut ev = Kevent::default();
@@ -210,6 +218,12 @@ impl Terminal {
             }
         }
     }
+    // True when more input is already queued, so an expensive redraw can wait for it.
+    pub fn typeahead(&self) -> bool {
+        let mut queued: i32 = 0;
+        !self.pending.is_empty()
+            || unsafe { ioctl(self.input.as_raw_fd(), FIONREAD, &mut queued) } == 0 && queued > 0
+    }
     pub fn event(&mut self) -> io::Result<Event> {
         loop {
             if self.stopped {
@@ -217,6 +231,11 @@ impl Terminal {
             }
             if let Some((event, used)) = parse(&self.pending) {
                 self.pending.drain(..used);
+                // Only Ctrl-L parses as Resize. It repaints from scratch, so bitmaps
+                // the terminal lost are sent again.
+                if event == Event::Resize {
+                    super::graphics::forget()
+                }
                 return Ok(event);
             }
             let lone_esc = self.pending == [27];
@@ -280,8 +299,11 @@ fn parse(buf: &[u8]) -> Option<(Event, usize)> {
         b'\r' | b'\n' => (Event::Enter, 1),
         127 | 8 => (Event::Backspace, 1),
         3 | 4 => (Event::Interrupt, 1),
+        // Ctrl-L redraws, as a resize does.
+        12 => (Event::Resize, 1),
         19 => (Event::Save, 1),
         21 => (Event::ClearLine, 1),
+        1..=26 => (Event::Ctrl(char::from(b'a' + b - 1)), 1),
         32..=126 => (Event::Char(b as char), 1),
         0xc2..=0xf4 => {
             let n = match b {
@@ -309,12 +331,13 @@ fn sequence(s: &[u8]) -> Event {
         b"H" | b"1~" => Event::Home,
         b"F" | b"4~" => Event::End,
         b"3~" => Event::Delete,
+        b"5~" => Event::PageUp,
+        b"6~" => Event::PageDown,
         _ => {
-            let Some(body) = s
-                .strip_prefix(b"<")
-                .and_then(|x| x.strip_suffix(b"M"))
-                .and_then(|x| std::str::from_utf8(x).ok())
-            else {
+            let Some((body, pressed)) = s.strip_prefix(b"<").and_then(|x| {
+                let (&last, body) = x.split_last()?;
+                Some((std::str::from_utf8(body).ok()?, last == b'M'))
+            }) else {
                 return Event::Other;
             };
             let mut v = body.split(';');
@@ -323,12 +346,19 @@ fn sequence(s: &[u8]) -> Event {
                 v.next().and_then(|s| s.parse::<u16>().ok()),
                 v.next().and_then(|s| s.parse::<u16>().ok()),
                 v.next(),
+                pressed,
             ) {
-                (Some("0"), Some(x), Some(y), None) if x > 0 && y > 0 => {
-                    Event::Click(x.into(), y.into())
+                (Some(b), Some(x), Some(y), None, pressed) if x > 0 && y > 0 => {
+                    let (x, y) = (x.into(), y.into());
+                    match (b, pressed) {
+                        ("0", true) => Event::Click(x, y),
+                        ("32", true) => Event::Drag(x, y),
+                        ("0", false) => Event::Release(x, y),
+                        ("64", true) => Event::Up,
+                        ("65", true) => Event::Down,
+                        _ => Event::Other,
+                    }
                 }
-                (Some("64"), _, _, None) => Event::Up,
-                (Some("65"), _, _, None) => Event::Down,
                 _ => Event::Other,
             }
         }
@@ -365,12 +395,32 @@ mod tests {
                 b"\x1bO",
                 b"B"
             ]),
-            [Event::Click(12, 7), Event::Other, Event::Up, Event::Down]
+            [
+                Event::Click(12, 7),
+                Event::Release(12, 7),
+                Event::Up,
+                Event::Down
+            ]
+        );
+        assert_eq!(
+            feed(&[b"\x1b[<32;14;9M\x1b[<0;15;9m\x1b[<64;1;1M\x1b[<2;3;4M\x16"]),
+            [
+                Event::Drag(14, 9),
+                Event::Release(15, 9),
+                Event::Up,
+                Event::Other,
+                Event::Ctrl('v')
+            ]
         );
         assert_eq!(feed(&[b"\x1b[3", b"~x"]), [Event::Delete, Event::Char('x')]);
+        assert_eq!(
+            feed(&[b"\x1b[5~\x1b[6", b"~"]),
+            [Event::PageUp, Event::PageDown]
+        );
         assert_eq!(parse(b"\x1b"), None);
         assert_eq!(parse(b"\x1b\x1b[A"), Some((Event::Esc, 1)));
         assert_eq!(parse(b"\x1bq"), Some((Event::Other, 2)));
+        assert_eq!(parse(b"\x0c"), Some((Event::Resize, 1)));
     }
 
     #[test]

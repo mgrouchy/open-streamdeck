@@ -126,6 +126,14 @@ fn controls<'a>(
         })
         .take_while(move |(x, n, ..)| x + n <= w)
 }
+pub fn all_fit(items: &[(char, &str)], w: usize) -> bool {
+    controls(items, w).count() == items.len()
+}
+// One hint line format for every screen: "keys  action" pairs, five spaces apart.
+pub fn hints(pairs: &[(&str, &str)]) -> String {
+    let pairs: Vec<_> = pairs.iter().map(|(k, a)| format!("{k}  {a}")).collect();
+    pairs.join("     ")
+}
 pub fn button_at(items: &[(char, &str)], w: usize, x: usize) -> Option<char> {
     controls(items, w)
         .find(|(start, n, ..)| (*start..start + n).contains(&x))

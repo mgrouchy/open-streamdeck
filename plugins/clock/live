@@ -1,0 +1,24 @@
+#!/bin/sh
+# Example live key: draw the time once a minute. Bind with deck:live, then clock.
+# sips renders a small SVG to the panel format: 72x72 JPEG rotated 180 degrees.
+draw() {
+    now=$(/bin/date +%H:%M)
+    /bin/cat > face.svg <<SVG
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144">
+<rect width="144" height="144" fill="#181818"/>
+<text x="72" y="88" font-family="Helvetica" font-size="44" font-weight="bold"
+      text-anchor="middle" fill="#ffffff">$now</text>
+</svg>
+SVG
+    /usr/bin/sips -s format jpeg -z 72 72 -r 180 face.svg --out face.jpg >/dev/null 2>&1 &&
+        echo 'image face.jpg'
+}
+(
+    while :; do
+        draw
+        /bin/sleep $((60 - $(/bin/date +%S | /usr/bin/sed 's/^0//')))
+    done
+) &
+# The controller closes our input when the page changes or it exits.
+while read -r line; do :; done
+kill $!
