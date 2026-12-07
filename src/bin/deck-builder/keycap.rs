@@ -1,13 +1,11 @@
 use super::{
     model::Key,
-    preview::{Preview, Rgb, mix},
+    preview::{Preview, mix},
+    theme::BED_RGB,
 };
 use open_streamdeck::layout::SIDE;
 
 type Point = (f32, f32);
-
-// The keybed behind the rounded corners must match theme::BED.
-const BED: Rgb = [34, 35, 43];
 
 // Signed distances in panel pixels, whatever the output scale.
 fn rounded((x, y): Point, inset: f32, r: f32) -> f32 {
@@ -154,7 +152,7 @@ pub fn render(key: &Key, scale: usize) -> Preview {
         let p = ((x as f32 + 0.5) / s, (y as f32 + 0.5) / s);
         let t = p.1 / SIDE as f32;
         let rim = mix([91, 93, 109], [15, 16, 21], t);
-        let base = mix(BED, [14, 15, 20], inside(rounded(p, 0., 10.)));
+        let base = mix(BED_RGB, [14, 15, 20], inside(rounded(p, 0., 10.)));
         let edge = mix(base, rim, inside(rounded((p.0, p.1 + 1.), 1.5, 9.)));
         let mut face = mix(top, bottom, t);
         if let Some(icon) = &key.icon {
@@ -173,7 +171,7 @@ mod tests {
     #[test]
     fn cap_has_transparent_looking_corners_and_a_quiet_empty_face() {
         let p = render(&Key::default(), 1);
-        assert_eq!(p.pixels()[0], BED);
+        assert_eq!(p.pixels()[0], BED_RGB);
         assert_ne!(p.pixels()[SIDE * 36 + 36], p.pixels()[SIDE * 30 + 30]);
     }
 
@@ -185,7 +183,7 @@ mod tests {
         let cap = render(&key, 3);
         let side = SIDE * 3;
         assert_eq!(cap.side(), side);
-        assert_eq!(cap.pixels()[0], BED);
+        assert_eq!(cap.pixels()[0], BED_RGB);
         let row: Vec<u8> = cap.pixels()[side * side / 2..][..side]
             .iter()
             .map(|p| p[0])

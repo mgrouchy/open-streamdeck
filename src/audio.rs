@@ -1,9 +1,10 @@
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Operation {
     ToggleMute,
     Adjust(i8),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Control<'a> {
     pub input: bool,
     pub uid: &'a str,

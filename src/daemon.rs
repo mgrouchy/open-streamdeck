@@ -348,8 +348,7 @@ mod tests {
 
     #[test]
     fn login_item_is_idempotent_and_does_not_clobber_other_files() {
-        let home = env::temp_dir().join(format!("deck-login-test-{}", std::process::id()));
-        fs::create_dir(&home).unwrap();
+        let home = open_streamdeck::testing::TempDir::new("deck-login-test");
         let path = login_path(&home);
         let plist = job_plist(
             LABEL,
@@ -372,7 +371,6 @@ mod tests {
         assert!(enable_login(&home, &plist).is_err());
         assert!(disable_login(&home).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "user plist");
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

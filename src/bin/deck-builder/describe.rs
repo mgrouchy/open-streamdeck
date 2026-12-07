@@ -5,7 +5,7 @@ use super::{
 };
 use open_streamdeck::{
     audio::{Control, Operation},
-    layout::plugin_dir,
+    layout::{plugin_dir, slot_name},
 };
 use std::path::Path;
 
@@ -99,7 +99,10 @@ const ASSIGN: &str =
 // A heading and plain sentences for the inspector; the first sentence also
 // stands alone on narrow screens.
 pub fn explain(key: &Key, n: usize) -> (&'static str, Vec<String>) {
-    let kept = format!("The original Elgato settings are kept in {n:02}.source.json.");
+    let kept = format!(
+        "The original Elgato settings are kept in {}.",
+        slot_name(n, "source.json")
+    );
     if key.invalid() {
         return (
             "NEEDS REPAIR",
@@ -331,14 +334,13 @@ mod tests {
 
     #[test]
     fn plugins_say_what_runs_and_when() {
-        let plugins = std::env::temp_dir().join(format!("deck-describe-{}", std::process::id()));
-        std::fs::create_dir_all(plugins.join("notify")).unwrap();
+        let plugins = open_streamdeck::testing::TempDir::new("deck-describe");
+        std::fs::create_dir(plugins.join("notify")).unwrap();
         std::fs::write(plugins.join("notify/run"), "").unwrap();
         // SAFETY: tests in this module are the only readers of this variable.
-        unsafe { std::env::set_var("OPEN_STREAMDECK_PLUGINS", &plugins) };
+        unsafe { std::env::set_var("OPEN_STREAMDECK_PLUGINS", &*plugins) };
         let run = said(&["deck:plugin", "notify", "hello"]);
         let live = said(&["deck:live", "clock"]);
-        std::fs::remove_dir_all(&plugins).unwrap();
         assert_eq!(run, "Runs plugins/notify/run with hello on each press.");
         assert!(live.starts_with("Runs plugins/clock/live while this page is shown."));
         assert!(live.contains("draws this key's face") && live.contains("Not installed"));

@@ -1,8 +1,8 @@
+use open_streamdeck::testing::TempDir;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 fn tty(case: &str) {
-    let temp = std::env::temp_dir().join(format!("deck-pty-{case}-{}", std::process::id()));
-    fs::create_dir(&temp).unwrap();
+    let temp = TempDir::new(&format!("deck-pty-{case}"));
     let builder = temp.join("deck-builder");
     fs::copy(env!("CARGO_BIN_EXE_deck-builder"), &builder).unwrap();
     // Never claim hardware, even if the UI mistakenly hands off early.
@@ -36,11 +36,10 @@ echo >> "$HOME/listed"
     let out = Command::new("/usr/bin/expect")
         .args(["-f", "tests/builder.exp", case])
         .arg(&builder)
-        .env("HOME", &temp)
+        .env("HOME", &*temp)
         .env("DECK_BUILDER_SHORTCUTS", &shortcuts)
         .output()
         .unwrap();
-    fs::remove_dir_all(temp).unwrap();
     assert!(
         out.status.success(),
         "{}{}",

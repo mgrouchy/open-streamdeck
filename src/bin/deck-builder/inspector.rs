@@ -1,4 +1,5 @@
 use super::{describe, model::Key, screen::short, theme::*};
+use open_streamdeck::layout::COLS;
 
 pub fn state(key: &Key) -> (&'static str, &'static str) {
     if key.invalid() {
@@ -49,7 +50,7 @@ pub fn draw(f: &mut String, x: usize, w: usize, top: usize, bottom: usize, key: 
     let room = (last + 1).saturating_sub(top + 1);
     let mut rows = vec![
         (
-            format!("KEY  {n:02}     /     R{} C{}", i / 5 + 1, i % 5 + 1),
+            format!("KEY  {n:02}     /     R{} C{}", i / COLS + 1, i % COLS + 1),
             MUTED,
         ),
         (String::new(), FG),

@@ -6,7 +6,6 @@ mod sync;
 use std::{
     collections::BTreeMap,
     env,
-    ffi::OsStr,
     fmt::Write as _,
     fs,
     io::{self, Write as _},
@@ -15,7 +14,12 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use open_streamdeck::layout::{MAPPED, REPORT, UNSUPPORTED};
+use open_streamdeck::{
+    layout::{
+        COLS, KEYS, MAPPED, REPORT, ROWS, UNSUPPORTED, in_elgato_profile, parent_dir, slot_file,
+    },
+    report::{self, Row},
+};
 
 // Delegate JSON decoding to the macOS plist utility. No parser or image codec
 // is linked into either binary. Each field lookup is a one-time import cost.
@@ -88,8 +92,8 @@ impl Manifest {
 fn slot(position: &str) -> Option<usize> {
     let (x, y) = position.split_once(',')?;
     let (x, y): (usize, usize) = (x.parse().ok()?, y.parse().ok()?);
-    if x < 5 && y < 3 && position == format!("{x},{y}") {
-        Some(1 + x + 5 * y)
+    if x < COLS && y < ROWS && position == format!("{x},{y}") {
+        Some(1 + x + COLS * y)
     } else {
         None
     }
@@ -306,7 +310,7 @@ fn import_page(
     paths: &Paths,
     nav: &mut Navigation,
     report: &mut Report,
-    occupied: &mut [bool; 15],
+    occupied: &mut [bool; KEYS],
     pinned: bool,
 ) -> io::Result<()> {
     let directory = &source.dir;
@@ -314,7 +318,7 @@ fn import_page(
         .manifest
         .as_ref()
         .ok_or_else(|| io::Error::other("missing page manifest"))?;
-    let mut seen = [false; 15];
+    let mut seen = [false; KEYS];
     for c in 0..page.count("Controllers")? {
         if page.required(&format!("Controllers.{c}.Type"), "string")? != "Keypad" {
             writeln!(report.text, "Skipped non-keypad controller {c}").unwrap();
@@ -342,7 +346,7 @@ fn import_page(
             let id = page.required(&format!("{key}.UUID"), "string")?;
             let mapped = mapping(page, &key, &id, nav);
             if let Some(m) = &mapped {
-                fs::write(dest.join(format!("{n:02}.action")), &m.definition)?;
+                fs::write(slot_file(dest, n, "action"), &m.definition)?;
             }
             let state = page
                 .field(&format!("{key}.State"), "integer")
@@ -362,7 +366,7 @@ fn import_page(
                 })
             };
             let art = if image.is_some_and(|p| {
-                open_streamdeck::artwork::panel_jpeg(&p, &dest.join(format!("{n:02}.jpg"))).is_ok()
+                open_streamdeck::artwork::panel_jpeg(&p, &slot_file(dest, n, "jpg")).is_ok()
             }) {
                 "static icon"
             } else if custom.is_some() {
@@ -374,7 +378,7 @@ fn import_page(
                 && let Some(m) = &mapped
                 && let Some(glyph) = glyph(&id, &m.definition)
             {
-                generated(&paths.scratch, &dest.join(format!("{n:02}.jpg")), glyph)
+                generated(&paths.scratch, &slot_file(dest, n, "jpg"), glyph)
             } else {
                 art
             };
@@ -383,7 +387,7 @@ fn import_page(
                 MAPPED
             } else {
                 report.inactive += 1;
-                page.keep_source(&key, &dest.join(format!("{n:02}.source.json")));
+                page.keep_source(&key, &slot_file(dest, n, "source.json"));
                 UNSUPPORTED
             };
             let note = if mapped.is_some() {
@@ -406,16 +410,19 @@ fn import_page(
                     _ => " (no verified native mapping for these settings)",
                 }
             };
-            let launches = match mapped.as_ref().and_then(|m| m.launches.as_ref()) {
-                Some(target) => format!("; key launches {target:?}"),
-                None => String::new(),
+            let row = Row {
+                slot: n,
+                position: pos,
+                status,
+                id: &id,
             };
-            writeln!(
-                report.text,
-                "{n:02} [{pos}] {status}: {}{launches} | {art}{note}",
-                id.escape_debug()
-            )
-            .unwrap();
+            let launches = mapped.as_ref().and_then(|m| m.launches.as_deref());
+            report::write_row(
+                &mut report.text,
+                &row,
+                launches,
+                format_args!("{art}{note}"),
+            );
         }
     }
     Ok(())
@@ -618,7 +625,7 @@ fn convert(source: &Path, dest: &Path) -> io::Result<String> {
             format!("{id}\n"),
         )?;
         writeln!(report.text, "\nPage {} -> {layout}", nav.index + 1).unwrap();
-        let mut occupied = [false; 15];
+        let mut occupied = [false; KEYS];
         import_page(
             page,
             &output,
@@ -664,10 +671,7 @@ fn import(source: &Path, dest: &Path) -> io::Result<String> {
     let source = source.canonicalize()?;
     // On a new machine the library does not exist yet. Resolve the nearest existing
     // ancestor so the checks below also cover the directories about to be created.
-    let wanted = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let wanted = parent_dir(dest);
     let mut existing = wanted;
     let mut missing = Vec::new();
     while !existing.exists() {
@@ -676,18 +680,11 @@ fn import(source: &Path, dest: &Path) -> io::Result<String> {
                 io::Error::other(format!("no such directory: {}", wanted.display()))
             })?,
         );
-        existing = existing
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        existing = parent_dir(existing);
     }
     let mut parent = existing.canonicalize()?;
     parent.extend(missing.iter().rev());
-    if parent.starts_with(&source)
-        || parent
-            .ancestors()
-            .any(|p| p.extension() == Some(OsStr::new("sdProfile")))
-    {
+    if parent.starts_with(&source) || in_elgato_profile(&parent) {
         return Err(io::Error::other(
             "destination must be outside Elgato profiles",
         ));
@@ -739,11 +736,10 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_streamdeck::testing::TempDir;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!("import-{name}-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> TempDir {
+        TempDir::new(&format!("import-{name}"))
     }
 
     #[test]
@@ -757,7 +753,6 @@ mod tests {
         assert_eq!(m.field("empty", "string").as_deref(), Some(""));
         assert_eq!(m.field("n", "integer").as_deref(), Some("5"));
         assert_eq!(m.field("n", "string"), None);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -772,7 +767,6 @@ mod tests {
         assert!(!jpg.exists());
         assert_eq!(generated(&dir, &jpg, d), "generated icon");
         assert!(jpg.is_file());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

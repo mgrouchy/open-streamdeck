@@ -1,14 +1,13 @@
-use open_streamdeck::layout::{KEYS, MARKER, REPORT, child_layout};
+use open_streamdeck::layout::{
+    KEYS, MARKER, REPORT, child_layout, family_root, in_elgato_profile, slot_file,
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 
 pub fn check_location(path: &Path) -> io::Result<()> {
-    if path.ancestors().any(|p| {
-        p.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("sdProfile"))
-    }) {
+    if in_elgato_profile(path) {
         return Err(io::Error::other(
             "edit an imported copy, not an Elgato profile",
         ));
@@ -89,7 +88,7 @@ fn is_layout(dir: &Path) -> bool {
 fn folder_keys(dir: &Path) -> Vec<(usize, String)> {
     (1..=KEYS)
         .filter_map(|n| {
-            let text = fs::read_to_string(dir.join(format!("{n:02}.action"))).ok()?;
+            let text = fs::read_to_string(slot_file(dir, n, "action")).ok()?;
             let target = text.strip_prefix("deck:folder\n")?.trim_end();
             Some((n, target.to_owned()))
         })
@@ -141,13 +140,7 @@ impl Library {
     }
 
     pub fn for_layout(layout: &Path) -> io::Result<Self> {
-        let mut profile = layout;
-        if let Some(parent) = layout.parent()
-            && is_page(layout)
-            && parent.join(REPORT).is_file()
-        {
-            profile = parent;
-        }
+        let profile = family_root(layout);
         let mut library = Self::at(
             profile
                 .parent()
@@ -213,13 +206,11 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_streamdeck::testing::TempDir;
+
     #[test]
     fn discovers_layouts_and_pages_not_unrelated_dirs_or_links() {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("deck-library-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        let root = TempDir::new("deck-library");
         for dir in [
             "A/page-02",
             "A/Images",
@@ -245,7 +236,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("B"), root.join("alias")).unwrap();
         let expected = ["A", "A/page-02", "B", "C"].map(|p| root.join(p));
         let lib = Library::for_layout(&root.join("A/page-02")).unwrap();
-        assert_eq!(lib.root, root);
+        assert_eq!(lib.root, *root);
         let paths = |lib: &Library| -> Vec<_> {
             lib.entries().unwrap().into_iter().map(|e| e.path).collect()
         };
@@ -254,15 +245,11 @@ mod tests {
             paths(&Library::for_layout(&root.join("Old")).unwrap()).contains(&root.join("Old"))
         );
         assert!(Library::at(&root.join("vendor.sdProfile")).is_err());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn groups_pages_then_folders_under_their_profile_with_human_labels() {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("deck-tree-{}", std::process::id()));
+        let root = TempDir::new("deck-tree");
         for dir in ["Imported/folder-01", "Imported/page-10", "Imported/page-02"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -299,6 +286,5 @@ mod tests {
             "Imported / Folder 1"
         );
         assert_eq!(title(Path::new("page-02x/page-007")), "page-02x / Page 7");
-        fs::remove_dir_all(root).unwrap();
     }
 }

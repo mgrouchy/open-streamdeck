@@ -36,11 +36,7 @@ fn direct_layout(dir: &Path, new: bool) -> io::Result<PathBuf> {
         library::check_location(&dir)?;
         return Ok(dir);
     }
-    let parent = dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
+    let parent = open_streamdeck::layout::parent_dir(dir).canonicalize()?;
     let dir = parent.join(
         dir.file_name()
             .ok_or_else(|| io::Error::other("expected a new directory name"))?,

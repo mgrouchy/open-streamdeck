@@ -1,7 +1,19 @@
+use super::preview::Rgb;
 use std::fmt::Write as _;
 
 pub const CANVAS: &str = "\x1b[48;2;21;21;27m";
-pub const BED: &str = "\x1b[48;2;34;35;43m";
+// The keybed is both a terminal background and the corners of rendered keycaps.
+macro_rules! background {
+    ($r:literal, $g:literal, $b:literal) => {
+        (
+            [$r, $g, $b],
+            concat!("\x1b[48;2;", $r, ";", $g, ";", $b, "m"),
+        )
+    };
+}
+const KEYBED: (Rgb, &str) = background!(34, 35, 43);
+pub const BED_RGB: Rgb = KEYBED.0;
+pub const BED: &str = KEYBED.1;
 pub const TITLE: &str = "\x1b[38;2;249;246;255m";
 pub const ACCENT_BG: &str = "\x1b[48;2;197;181;250m";
 pub const INK: &str = "\x1b[38;2;32;28;41m";

@@ -148,19 +148,20 @@ fn website(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_streamdeck::testing::TempDir;
     use std::{fs, io::Write as _};
 
-    fn fixture(name: &str, json: &str) -> Manifest {
-        let path =
-            std::env::temp_dir().join(format!("builtins-{name}-{}.json", std::process::id()));
+    fn fixture(name: &str, json: &str) -> (TempDir, Manifest) {
+        let dir = TempDir::new(&format!("builtins-{name}"));
+        let path = dir.join("manifest.json");
         let mut file = fs::File::create_new(&path).unwrap();
         file.write_all(json.as_bytes()).unwrap();
-        Manifest::at(path)
+        (dir, Manifest::at(path))
     }
 
     #[test]
     fn keynote_and_soundboard_become_literal_commands_and_unmapped_keys_keep_their_source() {
-        let page = fixture(
+        let (_dir, page) = fixture(
             "plugins",
             r#"{
             "sound":{"Settings":{"path":"/tmp/dun dun.mp3","volume":50,"actionType":1}},
@@ -196,13 +197,11 @@ mod tests {
             fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        fs::remove_file(kept).unwrap();
-        fs::remove_file(page.file).unwrap();
     }
 
     #[test]
     fn system_open_emits_one_literal_path() {
-        let page = fixture(
+        let (_dir, page) = fixture(
             "open",
             r#"{
             "app":{"Settings":{"path":"\"/Applications/Elgato Stream Deck.app\""}},
@@ -236,12 +235,11 @@ mod tests {
         ] {
             assert_eq!(definition(&page, "app", id), None);
         }
-        fs::remove_file(page.file).unwrap();
     }
 
     #[test]
     fn system_website_requires_default_browser_and_explicit_http_url() {
-        let page = fixture(
+        let (_dir, page) = fixture(
             "website",
             r#"{
             "mini":{"Settings":{"openInBrowser":true,"path":"http://twitch.tv"}},
@@ -283,6 +281,5 @@ mod tests {
         ] {
             assert_eq!(definition(&page, key, id), None, "{key}");
         }
-        fs::remove_file(page.file).unwrap();
     }
 }

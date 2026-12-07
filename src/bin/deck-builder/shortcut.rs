@@ -239,12 +239,10 @@ mod tests {
 
     #[test]
     fn saves_the_three_line_action_and_reads_it_back() {
-        let dir = env::temp_dir().join(format!("deck-shortcut-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = open_streamdeck::testing::TempDir::new("deck-shortcut");
         let saved = super::super::model::save_action(&dir, 4, &action("🎬 Movie time"));
         let text = std::fs::read_to_string(dir.join("04.action"));
         let keys = super::super::model::load(&dir);
-        std::fs::remove_dir_all(&dir).unwrap();
         saved.unwrap();
         assert_eq!(text.unwrap(), "/usr/bin/shortcuts\nrun\n🎬 Movie time\n");
         let keys = keys.unwrap();

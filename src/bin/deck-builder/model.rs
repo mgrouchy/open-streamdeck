@@ -1,7 +1,8 @@
 use super::{describe, library::child_label, preview::Preview, shortcut, slots, terminal};
 use open_streamdeck::{
     artwork,
-    layout::{KEYS, REPORT, UNSUPPORTED, arguments, valid_jpeg},
+    layout::{KEYS, REPORT, UNSUPPORTED, arguments, family_root, slot_file, valid_jpeg},
+    report,
 };
 use std::{
     cell::RefCell,
@@ -11,7 +12,6 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::Command,
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
     time::SystemTime,
@@ -95,21 +95,14 @@ fn preview(panel: &Path) -> io::Result<Preview> {
     Preview::decode(&fs::read(bmp)?)
 }
 
-// One sips run for many icons, which costs little more than one. sips names each output
-// after its input. The options are artwork::preview_bmp's; any file without a usable
-// output is converted again on its own, so one bad icon cannot fail the others.
+// Any file without a usable batch output is converted again on its own, so one bad
+// icon cannot fail the others and its error names it.
 fn previews(panels: &[PathBuf]) -> Vec<io::Result<Preview>> {
     if panels.is_empty() {
         return vec![];
     }
     let batch = Scratch::new(&env::temp_dir()).and_then(|out| {
-        Command::new("/usr/bin/sips")
-            .args(["-Z", "72", "-r", "180", "-s", "format", "bmp"])
-            .args(["-p", "72", "72", "--padColor", "181818"])
-            .args(panels)
-            .arg("--out")
-            .arg(&out.0)
-            .output()?;
+        artwork::preview_bmps(panels, &out.0)?;
         Ok(out)
     });
     panels
@@ -153,41 +146,19 @@ fn read_entry(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 fn migration(dir: &Path) -> Vec<Option<String>> {
     let mut unsupported = vec![None; KEYS];
-    let local = dir.join(REPORT);
-    let (report, layout) = if local.is_file() {
-        (local, ".")
-    } else if let (Some(parent), Some(page)) =
-        (dir.parent(), dir.file_name().and_then(|s| s.to_str()))
-        && open_streamdeck::layout::child_layout(page)
-    {
-        (parent.join(REPORT), page)
+    let profile = family_root(dir);
+    let layout = if profile == dir {
+        Some(".")
     } else {
-        return unsupported;
+        dir.file_name().and_then(|s| s.to_str())
     };
     // The report is historical context, not a prerequisite for editing a layout.
-    if !report.is_file() {
-        return unsupported;
-    }
-    let Ok(text) = fs::read_to_string(report) else {
+    let (Some(layout), Ok(text)) = (layout, fs::read_to_string(profile.join(REPORT))) else {
         return unsupported;
     };
-    let mut selected = false;
-    for line in text.lines() {
-        if let Some(header) = line.strip_prefix("Page ") {
-            selected = header
-                .split_once(" -> ")
-                .is_some_and(|(_, path)| path == layout);
-        } else if selected
-            && let Some((slot, row)) = line.split_once(" [")
-            && let Ok(n) = slot.parse::<usize>()
-            && (1..=KEYS).contains(&n)
-            && let Some((_, status)) = row.split_once("] ")
-            && let Some(detail) = status
-                .strip_prefix(UNSUPPORTED)
-                .and_then(|s| s.strip_prefix(": "))
-            && let Some((id, _)) = detail.rsplit_once(" | ")
-        {
-            unsupported[n - 1] = Some(id.to_owned());
+    for (_, row) in report::rows(&text).filter(|(page, _)| *page == layout) {
+        if row.status == UNSUPPORTED {
+            unsupported[row.slot - 1] = Some(row.id.to_owned());
         }
     }
     unsupported
@@ -219,10 +190,10 @@ pub fn read(dir: &Path) -> io::Result<Vec<Key>> {
             unsupported,
             ..Key::default()
         };
-        if let Err(e) = key.load_action(&dir.join(format!("{n:02}.action"))) {
+        if let Err(e) = key.load_action(&slot_file(dir, n, "action")) {
             key.action_error = Some(e.to_string());
         }
-        let icon = dir.join(format!("{n:02}.jpg"));
+        let icon = slot_file(dir, n, "jpg");
         match icon_stamp(&icon) {
             Ok(None) => (),
             Ok(Some(stamp)) => match PREVIEWS.with_borrow(|p| p.get(&stamp).cloned()) {
@@ -231,7 +202,7 @@ pub fn read(dir: &Path) -> io::Result<Vec<Key>> {
             },
             Err(e) => key.icon_error = Some(e.to_string()),
         }
-        key.source = dir.join(format!("{n:02}.source.json")).is_file();
+        key.source = slot_file(dir, n, "source.json").is_file();
         keys.push(key);
     }
     let panels: Vec<_> = convert.iter().map(|(_, path, _)| path.clone()).collect();
@@ -277,16 +248,6 @@ pub fn chord(code: &str, held: impl Fn(&str) -> bool) -> String {
         None => label.push_str(&format!("Key {code}")),
     }
     label
-}
-
-fn slot_path(dir: &Path, n: usize, extension: &str) -> io::Result<PathBuf> {
-    if !(1..=KEYS).contains(&n) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid key number",
-        ));
-    }
-    Ok(dir.join(format!("{n:02}.{extension}")))
 }
 
 impl Key {
@@ -443,7 +404,8 @@ pub fn command(lines: &[String]) -> io::Result<Vec<String>> {
 }
 
 pub fn save_action(dir: &Path, n: usize, lines: &[String]) -> io::Result<()> {
-    let destination = slot_path(dir, n, "action")?;
+    slots::check(n)?;
+    let destination = slot_file(dir, n, "action");
     let args = command(lines)?;
     let scratch = Scratch::new(dir)?;
     let temp = scratch.0.join("command");
@@ -475,7 +437,8 @@ pub fn convert_icon(dir: &Path, image: &Path) -> io::Result<Icon> {
 }
 
 pub fn save_icon(dir: &Path, n: usize, icon: &Icon) -> io::Result<()> {
-    publish(dir, &icon.temp, &slot_path(dir, n, "jpg")?)?;
+    slots::check(n)?;
+    publish(dir, &icon.temp, &slot_file(dir, n, "jpg"))?;
     PREVIEWS.with_borrow_mut(|p| p.insert(icon.stamp, icon.preview.clone()));
     Ok(())
 }
@@ -491,7 +454,8 @@ pub fn remove(dir: &Path, n: usize, what: &str) -> io::Result<()> {
             ));
         }
     };
-    fs::remove_file(slot_path(dir, n, extension)?).map_err(|e| match e.kind() {
+    slots::check(n)?;
+    fs::remove_file(slot_file(dir, n, extension)).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => io::Error::new(e.kind(), format!("Key {n:02} has no {what}")),
         _ => e,
     })
@@ -722,7 +686,7 @@ mod tests {
         assert!(valid_jpeg(&corrupt));
         for n in [1, 2, 3, 4, 5, 6] {
             fs::write(
-                dir.join(format!("{n:02}.jpg")),
+                slot_file(dir, n, "jpg"),
                 if n == 3 { &corrupt[..] } else { JPEG },
             )
             .unwrap();

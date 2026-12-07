@@ -1,5 +1,5 @@
 use super::terminal;
-use open_streamdeck::layout::SIDE;
+use open_streamdeck::layout::{COLS, ROWS, SIDE};
 
 pub struct Geometry {
     pub w: usize,
@@ -23,7 +23,7 @@ impl Geometry {
         Self::fit(h, w, zoom)
     }
     pub fn fit(h: usize, w: usize, zoom: bool) -> Self {
-        let (rows, cols) = if zoom { (1, 1) } else { (3, 5) };
+        let (rows, cols) = if zoom { (1, 1) } else { (ROWS, COLS) };
         // Short windows drop the blank rows around the title to keep the keybed.
         let top = if h < 24 { 3 } else { 5 };
         let bottom = h.saturating_sub(6).min(if zoom { 50 } else { 41 });

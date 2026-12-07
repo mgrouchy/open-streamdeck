@@ -1,7 +1,25 @@
-use std::path::Path;
+use crate::audio::Control;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-pub const KEYS: usize = 15;
+pub const COLS: usize = 5;
+pub const ROWS: usize = 3;
+pub const KEYS: usize = COLS * ROWS;
 pub const SIDE: usize = 72;
+
+// Everything that belongs to one key travels together.
+pub const PARTS: [&str; 3] = ["action", "jpg", "source.json"];
+
+// Key n's file with extension `ext`, such as "04.action".
+pub fn slot_name(n: usize, ext: &str) -> String {
+    format!("{n:02}.{ext}")
+}
+
+pub fn slot_file(dir: &Path, n: usize, ext: &str) -> PathBuf {
+    dir.join(slot_name(n, ext))
+}
 
 fn numbered(s: &str, prefix: &str) -> bool {
     s.strip_prefix(prefix)
@@ -9,6 +27,36 @@ fn numbered(s: &str, prefix: &str) -> bool {
 }
 pub fn child_layout(s: &str) -> bool {
     numbered(s, "page-") || numbered(s, "folder-")
+}
+
+// An imported page or folder belongs to the profile above it, which holds the report.
+pub fn family_root(dir: &Path) -> &Path {
+    match dir.parent() {
+        Some(parent)
+            if dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(child_layout)
+                && parent.join(REPORT).is_file() =>
+        {
+            parent
+        }
+        _ => dir,
+    }
+}
+
+// A bare file name's parent is the current directory.
+pub fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub fn in_elgato_profile(path: &Path) -> bool {
+    path.ancestors().any(|p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sdProfile"))
+    })
 }
 
 pub const SOURCE_ID: &str = ".elgato-profile-id";
@@ -19,6 +67,17 @@ pub const MARKER: &str = ".deck-profile";
 pub const REPORT: &str = "MIGRATION.txt";
 pub const UNSUPPORTED: &str = "UNSUPPORTED (inactive)";
 pub const MAPPED: &str = "mapped";
+// An id file such as SOURCE_ID or PAGE_ID, lowercased. Never read through a link, and
+// small, because the controller reads every sibling profile's.
+pub fn read_id(dir: &Path, name: &str) -> Option<String> {
+    let file = dir.join(name);
+    if !fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= 64) {
+        return None;
+    }
+    let id = fs::read_to_string(file).ok()?;
+    Some(id.trim().to_ascii_lowercase())
+}
+
 pub const MUSIC_TOGGLE: [&str; 3] = [
     "/usr/bin/osascript",
     "-e",
@@ -44,9 +103,9 @@ pub fn plugin_name(name: &str) -> bool {
 }
 
 // A user plugin is its own executable in its own directory, outside every profile.
-pub fn plugin_dir(name: &str) -> Option<std::path::PathBuf> {
+pub fn plugin_dir(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("OPEN_STREAMDECK_PLUGINS")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
                 Path::new(&home).join("Library/Application Support/open-streamdeck/plugins")
@@ -76,20 +135,67 @@ pub fn key_chord(code: &str, mods: &[String]) -> Option<(u16, u64)> {
     Some((code, flags))
 }
 
+// One parsed action file. Every deck binding borrows from the action's lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Binding<'a> {
+    Blank,
+    Back,
+    // "." or a page-NN layout.
+    Page(&'a str),
+    // A folder-NN layout.
+    Folder(&'a str),
+    // A sibling profile's Elgato source id.
+    Profile(&'a str),
+    Audio(Control<'a>),
+    Key {
+        code: u16,
+        flags: u64,
+    },
+    // "deck:live" when live; args are the lines after the name.
+    Plugin {
+        name: &'a str,
+        live: bool,
+        args: &'a [String],
+    },
+    // An absolute executable and its arguments, all lines included.
+    Exec(&'a [String]),
+}
+
+impl<'a> Binding<'a> {
+    pub fn parse(args: &'a [String]) -> Option<Self> {
+        Some(match args {
+            [cmd] if cmd == "deck:blank" => Self::Blank,
+            [cmd] if cmd == "deck:back" => Self::Back,
+            [cmd, page] if cmd == "deck:page" && (page == "." || numbered(page, "page-")) => {
+                Self::Page(page)
+            }
+            [cmd, id] if cmd == "deck:profile" && uuid(id) => Self::Profile(id),
+            [cmd, folder] if cmd == "deck:folder" && numbered(folder, "folder-") => {
+                Self::Folder(folder)
+            }
+            [cmd, rest @ ..] if cmd == "deck:audio" => Self::Audio(Control::parse(rest)?),
+            [cmd, name, args @ ..]
+                if matches!(cmd.as_str(), "deck:plugin" | "deck:live") && plugin_name(name) =>
+            {
+                Self::Plugin {
+                    name,
+                    live: cmd == "deck:live",
+                    args,
+                }
+            }
+            [cmd, code, mods @ ..] if cmd == "deck:key" => {
+                let (code, flags) = key_chord(code, mods)?;
+                Self::Key { code, flags }
+            }
+            [exe, ..] if Path::new(exe).is_absolute() => Self::Exec(args),
+            _ => return None,
+        })
+    }
+}
+
 pub fn arguments(text: &str) -> Result<Vec<String>, &'static str> {
     let args: Vec<_> = text.lines().map(str::to_owned).collect();
-    let valid = match args.as_slice() {
-        [cmd] if matches!(cmd.as_str(), "deck:blank" | "deck:back") => true,
-        [cmd, page] if cmd == "deck:page" => page == "." || numbered(page, "page-"),
-        [cmd, id] if cmd == "deck:profile" => uuid(id),
-        [cmd, folder] if cmd == "deck:folder" => numbered(folder, "folder-"),
-        [cmd, rest @ ..] if cmd == "deck:audio" => crate::audio::Control::parse(rest).is_some(),
-        [cmd, name, ..] if matches!(cmd.as_str(), "deck:plugin" | "deck:live") => plugin_name(name),
-        [cmd, code, mods @ ..] if cmd == "deck:key" => key_chord(code, mods).is_some(),
-        [exe, ..] => Path::new(exe).is_absolute(),
-        [] => false,
-    };
-    if valid && !text.contains('\0') {
+    if Binding::parse(&args).is_some() && !text.contains('\0') {
         Ok(args)
     } else {
         Err("expected an absolute executable or a valid deck binding")
@@ -127,6 +233,164 @@ pub fn valid_jpeg(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{audio::Operation, testing::TempDir};
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn binding_parses_every_deck_command_and_absolute_executables() {
+        let uid = "01234567-89AB-CDEF-0123-456789abcdef";
+        let profile = lines(&format!("deck:profile\n{uid}"));
+        let plugin = lines("deck:plugin\nmark\ntwo words\n");
+        let live = lines("deck:live\nmark");
+        let exec = lines("/bin/echo\nhello world\n");
+        let audio = lines("deck:audio\noutput\nUSB:Speaker\nUSB Speaker\nadjust\n-4");
+        let mute = lines("deck:audio\ninput\nUSB:Mic\nUSB Mic\nmute");
+        for (text, expected) in [
+            ("deck:blank", Binding::Blank),
+            ("deck:back", Binding::Back),
+            ("deck:page\n.", Binding::Page(".")),
+            ("deck:page\npage-02", Binding::Page("page-02")),
+            ("deck:page\npage-123", Binding::Page("page-123")),
+            ("deck:folder\nfolder-01", Binding::Folder("folder-01")),
+            (
+                "deck:key\n124\ncontrol\nshift",
+                Binding::Key {
+                    code: 124,
+                    flags: 0x4_0000 | 0x2_0000,
+                },
+            ),
+            ("deck:key\n0", Binding::Key { code: 0, flags: 0 }),
+            (
+                "deck:key\n127",
+                Binding::Key {
+                    code: 127,
+                    flags: 0,
+                },
+            ),
+        ] {
+            assert_eq!(Binding::parse(&lines(text)), Some(expected), "{text}");
+        }
+        assert_eq!(Binding::parse(&profile), Some(Binding::Profile(uid)));
+        assert_eq!(
+            Binding::parse(&plugin),
+            Some(Binding::Plugin {
+                name: "mark",
+                live: false,
+                args: &plugin[2..],
+            })
+        );
+        assert_eq!(
+            Binding::parse(&live),
+            Some(Binding::Plugin {
+                name: "mark",
+                live: true,
+                args: &[],
+            })
+        );
+        assert_eq!(Binding::parse(&exec), Some(Binding::Exec(&exec)));
+        let Some(Binding::Audio(control)) = Binding::parse(&audio) else {
+            panic!("expected an audio binding");
+        };
+        assert_eq!(
+            (control.input, control.uid, control.name, control.operation),
+            (false, "USB:Speaker", "USB Speaker", Operation::Adjust(-4))
+        );
+        let Some(Binding::Audio(control)) = Binding::parse(&mute) else {
+            panic!("expected an audio binding");
+        };
+        assert!(control.input && control.operation == Operation::ToggleMute);
+    }
+
+    #[test]
+    fn binding_rejects_everything_else() {
+        for bad in [
+            "",
+            "echo\nhi",
+            "relative/tool",
+            "deck:blank\nx",
+            "deck:back\nx",
+            "deck:page",
+            "deck:page\n..",
+            "deck:page\n../outside",
+            "deck:page\npage-2",
+            "deck:page\npage-0x",
+            "deck:page\nfolder-01",
+            "deck:page\npage-02\nextra",
+            "deck:folder\n.",
+            "deck:folder\npage-02",
+            "deck:profile",
+            "deck:profile\nnot-a-uuid",
+            "deck:profile\n0123456789abcdef0123456789abcdef0123",
+            "deck:audio",
+            "deck:audio\nboth\nuid\nname\nmute",
+            "deck:audio\noutput\n\nname\nmute",
+            "deck:audio\noutput\nuid\nname\nadjust\n0",
+            "deck:audio\noutput\nuid\nname\nadjust\n26",
+            "deck:audio\noutput\nuid\nname\nmute\nextra",
+            "deck:plugin",
+            "deck:plugin\n../x",
+            "deck:plugin\nUpper",
+            "deck:live\n",
+            "deck:key",
+            "deck:key\n128",
+            "deck:key\n-1",
+            "deck:key\n4\nhyper",
+            "deck:key\n4\nshift\nshift",
+            "deck:unknown",
+            "deck:exec\n/bin/true",
+        ] {
+            assert_eq!(Binding::parse(&lines(bad)), None, "{bad:?}");
+            assert!(arguments(bad).is_err(), "{bad:?}");
+        }
+        assert!(arguments("/bin/echo\0bad").is_err());
+        assert_eq!(
+            arguments("deck:page\npage-02\n").unwrap(),
+            ["deck:page", "page-02"]
+        );
+    }
+
+    #[test]
+    fn slot_files_and_path_rules() {
+        assert_eq!((KEYS, PARTS.len()), (15, 3));
+        assert_eq!(slot_name(4, "source.json"), "04.source.json");
+        assert_eq!(
+            slot_file(Path::new("/p"), 15, "jpg"),
+            Path::new("/p/15.jpg")
+        );
+        assert_eq!(parent_dir(Path::new("name")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("a/b")), Path::new("a"));
+        assert_eq!(parent_dir(Path::new("/")), Path::new("."));
+        for inside in ["/x/A.sdProfile", "/x/a.SDPROFILE/Profiles/p", "b.sdprofile"] {
+            assert!(in_elgato_profile(Path::new(inside)), "{inside}");
+        }
+        for outside in ["/x/sdProfile", "/x/a.sdProfiles/b", "/x/a/b"] {
+            assert!(!in_elgato_profile(Path::new(outside)), "{outside}");
+        }
+    }
+
+    #[test]
+    fn family_root_and_ids() {
+        let root = TempDir::new("layout-family");
+        let page = root.join("page-02");
+        let other = root.join("Other");
+        fs::create_dir(&page).unwrap();
+        fs::create_dir(&other).unwrap();
+        assert_eq!(family_root(&page), page);
+        fs::write(root.join(REPORT), "").unwrap();
+        assert_eq!(family_root(&page), &*root);
+        assert_eq!(family_root(&other), other);
+        assert_eq!(family_root(&root), &*root);
+        fs::write(page.join(PAGE_ID), " ABC-def\n").unwrap();
+        assert_eq!(read_id(&page, PAGE_ID).as_deref(), Some("abc-def"));
+        assert_eq!(read_id(&other, PAGE_ID), None);
+        fs::write(other.join(PAGE_ID), "x".repeat(65)).unwrap();
+        assert_eq!(read_id(&other, PAGE_ID), None);
+        std::os::unix::fs::symlink(page.join(PAGE_ID), root.join(PAGE_ID)).unwrap();
+        assert_eq!(read_id(&root, PAGE_ID), None);
+    }
 
     #[test]
     fn panel_jpeg_must_declare_72_by_72() {

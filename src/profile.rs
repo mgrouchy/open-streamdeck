@@ -1,5 +1,6 @@
 use open_streamdeck::layout::{
-    KEYS, MUSIC_TOGGLE, REPORT, arguments, child_layout, plugin_dir, valid_jpeg,
+    KEYS, MUSIC_TOGGLE, SOURCE_ID, arguments, family_root, plugin_dir, read_id, slot_file,
+    valid_jpeg,
 };
 use std::{
     fs, io,
@@ -32,12 +33,12 @@ pub fn load(directory: &Path) -> Result<Vec<Key>, String> {
     }
     (1..=KEYS)
         .map(|i| {
-            let path = directory.join(format!("{i:02}.action"));
+            let path = slot_file(directory, i, "action");
             let action = optional(fs::read_to_string(&path), &path)?
                 .map(|text| arguments(&text))
                 .transpose()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            let path = directory.join(format!("{i:02}.jpg"));
+            let path = slot_file(directory, i, "jpg");
             let icon = optional(fs::read(&path), &path)?;
             if icon.as_deref().is_some_and(|v| !valid_jpeg(v)) {
                 return Err(format!(
@@ -55,21 +56,6 @@ pub fn load(directory: &Path) -> Result<Vec<Key>, String> {
         .collect()
 }
 
-fn family_root(dir: &Path) -> &Path {
-    match dir.parent() {
-        Some(parent)
-            if dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(child_layout)
-                && parent.join(REPORT).is_file() =>
-        {
-            parent
-        }
-        _ => dir,
-    }
-}
-
 // Offline validation only: the resident controller loads one page at a time.
 pub fn check(directory: &Path) -> Result<usize, String> {
     let start = directory.canonicalize().map_err(|e| e.to_string())?;
@@ -79,7 +65,7 @@ pub fn check(directory: &Path) -> Result<usize, String> {
     while let Some(page) = pages.get(next).cloned() {
         next += 1;
         for (i, key) in load(&page)?.iter().enumerate() {
-            let slot = page.join(format!("{:02}.action", i + 1));
+            let slot = slot_file(&page, i + 1, "action");
             if let Some((name, entry)) = key.plugin()
                 && !plugin_dir(name).is_some_and(|dir| dir.join(entry).is_file())
             {
@@ -210,10 +196,7 @@ impl Active {
             {
                 continue;
             }
-            let marker = entry.path().join(open_streamdeck::layout::SOURCE_ID);
-            if fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.len() <= 64)
-                && fs::read_to_string(marker).is_ok_and(|s| s.trim().eq_ignore_ascii_case(id))
-            {
+            if read_id(&entry.path(), SOURCE_ID).is_some_and(|s| s.eq_ignore_ascii_case(id)) {
                 matches.push(entry.path());
             }
         }
@@ -471,10 +454,11 @@ impl Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_streamdeck::{layout::REPORT, testing::TempDir};
 
     #[test]
     fn navigate_nested_folders_and_wake_without_dispatching_an_action() {
-        let root = std::env::temp_dir().join(format!("mk2-navigation-{}", std::process::id()));
+        let root = TempDir::new("mk2-navigation");
         for name in ["page-02", "folder-01", "folder-02"] {
             fs::create_dir_all(root.join(name)).unwrap();
         }
@@ -522,39 +506,33 @@ mod tests {
         assert!(direct.press(1).unwrap());
         assert_eq!(direct.current, p.root);
         assert!(arguments("deck:page\n../outside").is_err());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn profile_switch_requires_one_imported_sibling_and_preserves_the_current_page_on_error() {
-        let lib = std::env::temp_dir().join(format!("mk2-switch-{}", std::process::id()));
+        let lib = TempDir::new("mk2-switch");
         let src = lib.join("Source");
         let dest = lib.join("Destination");
-        fs::create_dir_all(&src).unwrap();
+        fs::create_dir(&src).unwrap();
         fs::create_dir(&dest).unwrap();
         let id = "01234567-89ab-cdef-0123-456789abcdef";
         fs::write(src.join("01.action"), format!("deck:profile\n{id}\n")).unwrap();
         let mut p = Active::new(&src, load(&src).unwrap()).unwrap();
         assert!(p.press(0).is_err());
-        fs::write(
-            dest.join(open_streamdeck::layout::SOURCE_ID),
-            id.to_ascii_uppercase(),
-        )
-        .unwrap();
-        fs::write(src.join(open_streamdeck::layout::SOURCE_ID), id).unwrap();
+        fs::write(dest.join(SOURCE_ID), id.to_ascii_uppercase()).unwrap();
+        fs::write(src.join(SOURCE_ID), id).unwrap();
         assert!(p.press(0).is_err());
         assert_eq!(p.root, src.canonicalize().unwrap());
-        fs::remove_file(src.join(open_streamdeck::layout::SOURCE_ID)).unwrap();
+        fs::remove_file(src.join(SOURCE_ID)).unwrap();
         assert!(p.press(0).unwrap());
         assert_eq!(p.root, dest.canonicalize().unwrap());
-        fs::remove_dir_all(lib).unwrap();
     }
 
     #[test]
     fn music_notifications_repaint_only_visible_toggles() {
-        let root = std::env::temp_dir().join(format!("mk2-playback-{}", std::process::id()));
+        let root = TempDir::new("mk2-playback");
         let page = root.join("page-02");
-        fs::create_dir_all(&page).unwrap();
+        fs::create_dir(&page).unwrap();
         let toggle = "/usr/bin/osascript\n-e\ntell application \"Music\" to playpause\n";
         for file in ["06.action", "07.action", "page-02/03.action"] {
             fs::write(root.join(file), toggle).unwrap();
@@ -566,9 +544,9 @@ mod tests {
         .unwrap();
         // Identical base images on both pages; only the effective playback faces differ.
         let art = include_bytes!("../example/01.jpg");
-        for dir in [&root, &page] {
+        for dir in [&root, page.as_path()] {
             for slot in [3, 6, 7, 8] {
-                fs::write(dir.join(format!("{slot:02}.jpg")), art).unwrap();
+                fs::write(slot_file(dir, slot, "jpg"), art).unwrap();
             }
             fs::write(dir.join("01.action"), "deck:blank").unwrap();
         }
@@ -591,12 +569,11 @@ mod tests {
         assert_eq!(p.music_state(true), 1 << 2);
         assert_eq!(p.music_state(false), 1 << 2);
         assert_eq!(p.face(2), art);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn plugin_runs_in_its_own_directory_with_the_key_and_profile() {
-        let base = std::env::temp_dir().join(format!("deck-plugins-{}", std::process::id()));
+        let base = TempDir::new("deck-plugins");
         let plugin = base.join("plugins/mark");
         let profile = base.join("profile");
         fs::create_dir_all(&plugin).unwrap();
@@ -687,14 +664,11 @@ mod tests {
         ] {
             assert!(arguments(bad).is_err());
         }
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn press_runs_configured_executable() {
-        let output =
-            std::env::temp_dir().join(format!("open-streamdeck-test-{}", std::process::id()));
-        fs::create_dir(&output).unwrap();
+        let output = TempDir::new("open-streamdeck-test");
         fs::write(output.join("15.action"), "/usr/bin/touch\nit worked\n").unwrap();
         let mut keys = load(&output).unwrap();
         keys[14].press(&output, 14);
@@ -703,7 +677,6 @@ mod tests {
         assert!(output.join("it worked").is_file());
         keys[0].press(&output, 0);
         assert!(keys[0].worker.is_none());
-        fs::remove_dir_all(output).unwrap();
     }
 
     #[test]

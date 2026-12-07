@@ -1,7 +1,12 @@
 use crate::layout::valid_jpeg;
-use std::{fs, io, path::Path, process::Command};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-fn convert(input: &Path, output: &Path, format: &str, quality: Option<&str>) -> io::Result<()> {
+// Inputs and --out follow these options.
+fn sips(format: &str, quality: Option<&str>) -> Command {
     let mut sips = Command::new("/usr/bin/sips");
     sips.args(["-Z", "72", "-r", "180", "-s", "format", format]);
     if let Some(quality) = quality {
@@ -11,7 +16,11 @@ fn convert(input: &Path, output: &Path, format: &str, quality: Option<&str>) -> 
     // The pad color is also the matte for transparent pixels. sips ignores options
     // that follow --padColor, so it stays last.
     sips.args(["-p", "72", "72", "--padColor", "181818"]);
-    let result = sips
+    sips
+}
+
+fn convert(input: &Path, output: &Path, format: &str, quality: Option<&str>) -> io::Result<()> {
+    let result = sips(format, quality)
         .arg(input.canonicalize()?)
         .arg("--out")
         .arg(output)
@@ -54,14 +63,25 @@ pub fn preview_bmp(panel: &Path, output: &Path) -> io::Result<()> {
     convert(panel, output, "bmp", None)
 }
 
+// One sips run for many panels, which costs little more than one. Each output is named
+// after its input with a .bmp extension; a panel sips could not convert has none, and
+// its failure does not fail the others. Errors only when sips cannot run.
+pub fn preview_bmps(panels: &[PathBuf], out_dir: &Path) -> io::Result<()> {
+    sips("bmp", None)
+        .args(panels)
+        .arg("--out")
+        .arg(out_dir)
+        .output()
+        .map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn panel_jpeg_letterboxes_composites_and_rotates_a_transparent_glyph() {
-        let dir = std::env::temp_dir().join(format!("panel-jpeg-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let dir = crate::testing::TempDir::new("panel-jpeg");
         let source = dir.join("glyph.tga");
         let panel = dir.join("panel.jpg");
         let bitmap = dir.join("decoded.bmp");
@@ -95,7 +115,6 @@ mod tests {
                 .success()
         );
         let bmp = fs::read(bitmap).unwrap();
-        fs::remove_dir_all(dir).unwrap();
         let int = |at| i32::from_le_bytes(bmp[at..at + 4].try_into().unwrap());
         assert_eq!((int(18), int(22).abs()), (72, 72));
         assert_eq!(&bmp[28..30], &[24, 0]);

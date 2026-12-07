@@ -6,40 +6,27 @@ use std::{
     process::Command,
 };
 
-use open_streamdeck::layout::{PAGE_ID, REPORT, SOURCE_ID, arguments};
+use open_streamdeck::{
+    layout::{KEYS, PAGE_ID, REPORT, SOURCE_ID, arguments, parent_dir, read_id, slot_file},
+    report,
+};
 
 // The profile as it was before the latest sync. One generation is kept.
 const BACKUP: &str = ".before-sync";
 
-type Rows = BTreeMap<String, String>;
+type Rows = BTreeMap<usize, String>;
 
 // Layout -> slot -> the Elgato position and action id an import recorded there.
 fn origins(profile: &Path) -> BTreeMap<String, Rows> {
-    let mut found: BTreeMap<String, Rows> = BTreeMap::new();
-    let mut layout = String::new();
-    let report = fs::read_to_string(profile.join(REPORT)).unwrap_or_default();
-    for line in report.lines() {
-        if line == "Sync:" {
-            break;
-        }
-        if let Some((_, name)) = line
-            .strip_prefix("Page ")
-            .and_then(|l| l.split_once(" -> "))
-        {
-            layout = name.into();
-            found.entry(layout.clone()).or_default();
-        } else if let Some((slot, rest)) = line.split_once(" [")
-            && slot.len() == 2
-            && slot.bytes().all(|b| b.is_ascii_digit())
-            && let Some((position, rest)) = rest.split_once("] ")
-            && let Some((_, id)) = rest.split_once(": ")
-        {
-            let id = id.split([';', '|']).next().unwrap_or(id).trim_end();
-            found
-                .entry(layout.clone())
-                .or_default()
-                .insert(slot.into(), format!("{position} {id}"));
-        }
+    let text = fs::read_to_string(profile.join(REPORT)).unwrap_or_default();
+    let mut found: BTreeMap<String, Rows> = report::pages(&text)
+        .map(|layout| (layout.to_owned(), Rows::new()))
+        .collect();
+    for (layout, row) in report::rows(&text) {
+        found
+            .entry(layout.to_owned())
+            .or_default()
+            .insert(row.slot, format!("{} {}", row.position, row.id));
     }
     found
 }
@@ -57,12 +44,6 @@ fn layouts(profile: &Path) -> io::Result<Vec<String>> {
     }
     names.sort();
     Ok(names)
-}
-
-fn marker(dir: &Path, name: &str) -> Option<String> {
-    fs::read_to_string(dir.join(name))
-        .ok()
-        .map(|id| id.trim().to_ascii_lowercase())
 }
 
 // Only a key's settings identify it. The saved definition also holds the plugin's
@@ -102,11 +83,11 @@ fn carry(old: &Path, new: &Path, notes: &mut String) -> io::Result<()> {
     let mut names = BTreeMap::new();
     let mut own = Vec::new();
     for layout in layouts(old)? {
-        let id = marker(&old.join(&layout), PAGE_ID);
+        let id = read_id(&old.join(&layout), PAGE_ID);
         let target = match &id {
             Some(id) => fresh
                 .iter()
-                .find(|name| marker(&new.join(name), PAGE_ID).as_ref() == Some(id)),
+                .find(|name| read_id(&new.join(name), PAGE_ID).as_ref() == Some(id)),
             // An import from before pages were identified: the same name counts
             // only when every key on the page is unchanged.
             None if was.contains_key(&layout) => fresh
@@ -147,9 +128,9 @@ fn carry(old: &Path, new: &Path, notes: &mut String) -> io::Result<()> {
             was.get(layout).unwrap_or(&empty),
             now.get(target).unwrap_or(&empty),
         );
-        for n in 1..=15 {
+        for n in 1..=KEYS {
             let slot = format!("{n:02}");
-            let file = |dir: &Path, part: &str| dir.join(format!("{slot}.{part}"));
+            let file = |dir: &Path, part: &str| slot_file(dir, n, part);
             let Ok(mine) = fs::read_to_string(file(&from, "action")) else {
                 continue;
             };
@@ -168,12 +149,12 @@ fn carry(old: &Path, new: &Path, notes: &mut String) -> io::Result<()> {
                 }
                 continue;
             }
-            let same = before.get(&slot) == after.get(&slot)
+            let same = before.get(&n) == after.get(&n)
                 && match settings(&file(&to, "source.json")) {
                     None => true,
                     // Imports from before settings were kept have nothing to compare.
                     theirs => match settings(&file(&from, "source.json")) {
-                        None => marker(&from, PAGE_ID).is_none(),
+                        None => read_id(&from, PAGE_ID).is_none(),
                         mine => mine == theirs,
                     },
                 };
@@ -207,7 +188,7 @@ fn carry(old: &Path, new: &Path, notes: &mut String) -> io::Result<()> {
 }
 
 fn installed(profile: &Path) -> io::Result<PathBuf> {
-    let id = marker(profile, SOURCE_ID).ok_or_else(|| {
+    let id = read_id(profile, SOURCE_ID).ok_or_else(|| {
         io::Error::other("this profile does not record its Elgato source; pass SOURCE.sdProfile")
     })?;
     let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?;
@@ -234,11 +215,7 @@ pub fn sync(profile: &Path, source: Option<&Path>) -> io::Result<String> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::other("profile needs a plain name"))?;
-    let library = profile
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
+    let library = parent_dir(profile).canonicalize()?;
     let profile = library.join(name);
     let fresh = library.join(format!(".{name}.sync"));
     // A sync stopped between its two renames left the profile inside its work directory.
@@ -264,7 +241,7 @@ pub fn sync(profile: &Path, source: Option<&Path>) -> io::Result<String> {
     };
     let mut text = super::import(&source, &fresh)?;
     let prepare = || {
-        let (mine, theirs) = (marker(&profile, SOURCE_ID), marker(&fresh, SOURCE_ID));
+        let (mine, theirs) = (read_id(&profile, SOURCE_ID), read_id(&fresh, SOURCE_ID));
         if mine.is_some() && mine != theirs {
             return Err(io::Error::other(
                 "the source is not the Elgato profile this one was imported from",
@@ -311,16 +288,17 @@ pub fn sync(profile: &Path, source: Option<&Path>) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_streamdeck::testing::TempDir;
 
     struct Fixture {
-        root: PathBuf,
+        root: TempDir,
         source: PathBuf,
         dest: PathBuf,
     }
 
     impl Fixture {
         fn new(name: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("sync-{name}-{}", std::process::id()));
+            let root = TempDir::new(&format!("sync-{name}"));
             let source = root.join("01234567-89AB-CDEF-0123-456789ABCDEF.sdProfile");
             fs::create_dir_all(source.join("Profiles")).unwrap();
             let dest = root.join("deck");
@@ -358,12 +336,6 @@ mod tests {
 
         fn bind(&self, file: &str, action: &str) {
             fs::write(self.dest.join(file), action).unwrap();
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
         }
     }
 

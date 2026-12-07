@@ -6,6 +6,7 @@ use super::{
     terminal::{self, Event, Terminal},
     theme::*,
 };
+use open_streamdeck::layout::{COLS, ROWS};
 use std::{
     env, io,
     path::{Path, PathBuf},
@@ -531,8 +532,8 @@ impl Picker {
         let rows = l.hint().saturating_sub(1 + first);
         // Three rows of half-height keys, with gaps and a border only when they leave keys of 4 or more.
         let fit = |pad: usize| {
-            let tall = rows.saturating_sub(4 * pad) / 3 * 2;
-            let wide = w.saturating_sub(4 + 2 * pad) / 5;
+            let tall = rows.saturating_sub(4 * pad) / ROWS * 2;
+            let wide = w.saturating_sub(4 + 2 * pad) / COLS;
             tall.min(wide).min(12) & !1
         };
         let pad = usize::from(fit(1) >= 4);
@@ -541,12 +542,12 @@ impl Picker {
             return;
         }
         let (pitch_x, pitch_y) = (side + 1, side / 2 + pad);
-        for r in 0..3 * pitch_y + pad {
-            field(f, first + r, x, 5 * pitch_x - 1 + 2 * pad, "", BED, FG)
+        for r in 0..ROWS * pitch_y + pad {
+            field(f, first + r, x, COLS * pitch_x - 1 + 2 * pad, "", BED, FG)
         }
         for (i, key) in keys.iter().enumerate() {
-            let kx = x + pad + i % 5 * pitch_x;
-            let ky = first + pad + i / 5 * pitch_y;
+            let kx = x + pad + i % COLS * pitch_x;
+            let ky = first + pad + i / COLS * pitch_y;
             // Thumbnails stay at panel size: each cursor move resends changed keys,
             // about 20 KB each instead of 83 KB at 2x.
             let cap = keycap::render(key, 1);

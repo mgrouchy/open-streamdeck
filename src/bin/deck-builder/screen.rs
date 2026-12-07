@@ -8,7 +8,7 @@ use super::{
     terminal::{self, Event, Terminal},
     theme::*,
 };
-use open_streamdeck::layout::KEYS;
+use open_streamdeck::layout::{COLS, KEYS};
 use std::{
     fmt::Write as _,
     io,
@@ -193,7 +193,7 @@ impl Grid {
             .iter()
             .filter(|k| !k.invalid() && !k.args.is_empty())
             .count();
-        let count = format!("{n:02} / 15 assigned");
+        let count = format!("{n:02} / {KEYS} assigned");
         field(f, g.top, 3, g.bed_width, "", BED, MUTED);
         field(
             f,
@@ -309,7 +309,9 @@ impl Grid {
         } else {
             let text = if !self.zoom && Geometry::new(true).fits() {
                 let (rows, cols) = Geometry::minimum();
-                format!("All 15 keys need {rows} rows and {cols} columns. Press v to zoom one key.")
+                format!(
+                    "All {KEYS} keys need {rows} rows and {cols} columns. Press v to zoom one key."
+                )
             } else {
                 "Enlarge the terminal to see the deck.".into()
             };
@@ -393,10 +395,10 @@ impl Grid {
     fn step(&mut self, event: &Event) -> bool {
         let s = self.selected;
         self.selected = match event {
-            Event::Char('h') | Event::Left if !s.is_multiple_of(5) => s - 1,
-            Event::Char('l') | Event::Right if s % 5 < 4 => s + 1,
-            Event::Char('k') | Event::Up if s >= 5 => s - 5,
-            Event::Char('j') | Event::Down if s < 10 => s + 5,
+            Event::Char('h') | Event::Left if !s.is_multiple_of(COLS) => s - 1,
+            Event::Char('l') | Event::Right if s % COLS < COLS - 1 => s + 1,
+            Event::Char('k') | Event::Up if s >= COLS => s - COLS,
+            Event::Char('j') | Event::Down if s < KEYS - COLS => s + COLS,
             _ => return false,
         };
         true

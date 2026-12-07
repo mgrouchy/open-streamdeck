@@ -1,10 +1,13 @@
-use open_streamdeck::layout::{MAPPED, MUSIC_TOGGLE, REPORT, UNSUPPORTED, arguments};
+use open_streamdeck::{
+    layout::{MAPPED, MUSIC_TOGGLE, REPORT, UNSUPPORTED, arguments},
+    report,
+    testing::TempDir,
+};
 use std::{fs, path::Path, process::Command};
 
 #[test]
 fn migrates_current_and_other_pages_without_overwriting() {
-    let root = std::env::temp_dir().join(format!("mk2-import-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
+    let root = TempDir::new("mk2-import");
     let source = root.join("01234567-89AB-CDEF-0123-456789ABCDEF.sdProfile");
     let page = source.join("Profiles/ABC");
     fs::create_dir_all(&page).unwrap();
@@ -114,8 +117,9 @@ fn migrates_current_and_other_pages_without_overwriting() {
         assert!(report.lines().any(|line| line == row), "{row}\n{report}");
     }
     let rows = |status: &str| {
-        let infix = format!("] {status}: ");
-        report.lines().filter(|l| l.contains(&infix)).count()
+        report::rows(&report)
+            .filter(|(_, row)| row.status == status)
+            .count()
     };
     assert!(report.ends_with(&format!(
         "\nSummary: {} mapped, {} inactive across 3 layouts.\n",
@@ -134,5 +138,4 @@ fn migrates_current_and_other_pages_without_overwriting() {
         fs::read_to_string(source.join("manifest.json")).unwrap(),
         manifest
     );
-    fs::remove_dir_all(root).unwrap();
 }

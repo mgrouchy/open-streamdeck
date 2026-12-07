@@ -1,5 +1,5 @@
 use super::model::{Scratch, sync_dir};
-use open_streamdeck::layout::KEYS;
+use open_streamdeck::layout::{KEYS, PARTS, slot_file, slot_name};
 use std::{
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
@@ -8,18 +8,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Everything that belongs to one key travels together.
-pub const PARTS: [&str; 3] = ["action", "jpg", "source.json"];
-
 // While a scratch directory holds a journal under this name, a change to the keys it
 // lists is in progress, and recovery puts every one of them back as the journal holds it.
 const PENDING: &str = "pending";
 // The journal's keys, so that recovery also removes parts a key did not have.
 const LIST: &str = "keys";
-
-fn part(dir: &Path, n: usize, ext: &str) -> PathBuf {
-    dir.join(format!("{n:02}.{ext}"))
-}
 
 fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
@@ -31,14 +24,14 @@ fn exists(path: &Path) -> io::Result<bool> {
 
 pub fn occupied(dir: &Path, n: usize) -> io::Result<bool> {
     for ext in PARTS {
-        if exists(&part(dir, n, ext))? {
+        if exists(&slot_file(dir, n, ext))? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn check(n: usize) -> io::Result<()> {
+pub fn check(n: usize) -> io::Result<()> {
     if (1..=KEYS).contains(&n) {
         Ok(())
     } else {
@@ -115,7 +108,7 @@ fn digest(path: &Path) -> io::Result<Option<u64>> {
 fn digests(dir: &Path, slots: &[usize]) -> io::Result<Vec<Option<u64>>> {
     slots
         .iter()
-        .flat_map(|&n| PARTS.map(|ext| part(dir, n, ext)))
+        .flat_map(|&n| PARTS.map(|ext| slot_file(dir, n, ext)))
         .map(|path| digest(&path))
         .collect()
 }
@@ -130,9 +123,9 @@ fn begin(dir: &Path, root: &Path, slots: &[usize]) -> io::Result<PathBuf> {
         for &n in slots {
             check(n)?;
             for ext in PARTS {
-                let file = part(dir, n, ext);
+                let file = slot_file(dir, n, ext);
                 if exists(&file)? {
-                    save(&file, &part(&draft, n, ext))?
+                    save(&file, &slot_file(&draft, n, ext))?
                 }
             }
             list.push_str(&format!("{n:02}\n"));
@@ -171,7 +164,7 @@ fn restore(dir: &Path, journal: &Path) -> io::Result<()> {
         let n = line.parse().map_err(io::Error::other)?;
         check(n)?;
         for ext in PARTS {
-            let (kept, live) = (part(journal, n, ext), part(dir, n, ext));
+            let (kept, live) = (slot_file(journal, n, ext), slot_file(dir, n, ext));
             if exists(&kept)? {
                 if digest(&kept)? == digest(&live).unwrap_or(None) {
                     continue;
@@ -244,18 +237,18 @@ pub fn exchange(dir: &Path, a: usize, b: usize) -> io::Result<String> {
     let hold = Scratch::new(dir)?;
     let held = |ext| hold.0.join(ext);
     for ext in PARTS {
-        if exists(&part(dir, a, ext))? {
-            place(&part(dir, a, ext), &held(ext))?
+        if exists(&slot_file(dir, a, ext))? {
+            place(&slot_file(dir, a, ext), &held(ext))?
         }
     }
     for ext in PARTS {
-        if exists(&part(dir, b, ext))? {
-            place(&part(dir, b, ext), &part(dir, a, ext))?
+        if exists(&slot_file(dir, b, ext))? {
+            place(&slot_file(dir, b, ext), &slot_file(dir, a, ext))?
         }
     }
     for ext in PARTS {
         if exists(&held(ext))? {
-            place(&held(ext), &part(dir, b, ext))?
+            place(&held(ext), &slot_file(dir, b, ext))?
         }
     }
     Ok(match (full_a, full_b) {
@@ -364,10 +357,10 @@ impl Clipboard {
         }
         let files = Scratch::new(dir)?;
         for ext in PARTS {
-            let file = part(dir, n, ext);
+            let file = slot_file(dir, n, ext);
             if exists(&file)? {
                 copy(&file, &files.0.join(ext))
-                    .map_err(|e| io::Error::new(e.kind(), format!("{n:02}.{ext}: {e}")))?
+                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", slot_name(n, ext))))?
             }
         }
         Ok(Self { files, caption })
@@ -379,7 +372,7 @@ impl Clipboard {
         check(n)?;
         let staging = Scratch::new(dir)?;
         for ext in PARTS {
-            let (copied, file) = (self.files.0.join(ext), part(dir, n, ext));
+            let (copied, file) = (self.files.0.join(ext), slot_file(dir, n, ext));
             if exists(&copied)? {
                 let temp = staging.0.join(ext);
                 copy(&copied, &temp)?;
@@ -407,14 +400,14 @@ mod tests {
     // Each part's text, or "-" when it is absent.
     fn slot(dir: &Path, n: usize) -> Vec<String> {
         PARTS
-            .map(|ext| fs::read_to_string(part(dir, n, ext)).unwrap_or_else(|_| "-".into()))
+            .map(|ext| fs::read_to_string(slot_file(dir, n, ext)).unwrap_or_else(|_| "-".into()))
             .to_vec()
     }
 
     fn fill(dir: &Path, n: usize, parts: [&str; 3]) {
         for (ext, text) in PARTS.into_iter().zip(parts) {
             if text != "-" {
-                fs::write(part(dir, n, ext), text).unwrap()
+                fs::write(slot_file(dir, n, ext), text).unwrap()
             }
         }
     }
@@ -492,18 +485,24 @@ mod tests {
             &|dir| {
                 let held = dir.join("held");
                 fs::create_dir(&held).unwrap();
-                fs::rename(part(dir, 4, "action"), held.join("action")).unwrap();
-                fs::rename(part(dir, 4, "jpg"), held.join("jpg")).unwrap();
-                fs::rename(part(dir, 9, "action"), part(dir, 4, "action")).unwrap();
+                fs::rename(slot_file(dir, 4, "action"), held.join("action")).unwrap();
+                fs::rename(slot_file(dir, 4, "jpg"), held.join("jpg")).unwrap();
+                fs::rename(slot_file(dir, 9, "action"), slot_file(dir, 4, "action")).unwrap();
             },
             // Linked to the new name, old name not yet removed.
-            &|dir| fs::hard_link(part(dir, 9, "source.json"), part(dir, 4, "source.json")).unwrap(),
+            &|dir| {
+                fs::hard_link(
+                    slot_file(dir, 9, "source.json"),
+                    slot_file(dir, 4, "source.json"),
+                )
+                .unwrap()
+            },
             // Swap finished except for one held file.
             &|dir| {
-                fs::remove_file(part(dir, 4, "action")).unwrap();
-                fs::rename(part(dir, 9, "action"), part(dir, 4, "action")).unwrap();
-                fs::write(part(dir, 9, "action"), "four\n").unwrap();
-                fs::rename(part(dir, 9, "jpg"), part(dir, 4, "jpg")).unwrap();
+                fs::remove_file(slot_file(dir, 4, "action")).unwrap();
+                fs::rename(slot_file(dir, 9, "action"), slot_file(dir, 4, "action")).unwrap();
+                fs::write(slot_file(dir, 9, "action"), "four\n").unwrap();
+                fs::rename(slot_file(dir, 9, "jpg"), slot_file(dir, 4, "jpg")).unwrap();
             },
             // Nothing moved yet.
             &|_| (),
@@ -545,9 +544,9 @@ mod tests {
             transact::<()>(dir, &root, &[4, 9], &root.join("undone"), || {
                 // Key 04 is back; 09 still holds 04's files.
                 for ext in PARTS {
-                    let _ = fs::remove_file(part(dir, 4, ext));
-                    if exists(&part(&step, 4, ext)).unwrap() {
-                        fs::copy(part(&step, 4, ext), part(dir, 4, ext)).unwrap();
+                    let _ = fs::remove_file(slot_file(dir, 4, ext));
+                    if exists(&slot_file(&step, 4, ext)).unwrap() {
+                        fs::copy(slot_file(&step, 4, ext), slot_file(dir, 4, ext)).unwrap();
                     }
                 }
                 panic!("editor stopped")
@@ -607,7 +606,7 @@ mod tests {
         assert_eq!(history.steps.len(), 1);
 
         // Undo fails on key 09 after putting 04 back: both stay swapped, and undo can retry.
-        let kept = part(&history.steps[0].path, 9, "action");
+        let kept = slot_file(&history.steps[0].path, 9, "action");
         mode(&kept, 0o000);
         assert!(
             history
@@ -637,7 +636,7 @@ mod tests {
         fill(dir, 7, ["/bin/seven\n", "-", "-"]);
         let mut history = History::default();
         let failed = history.record(dir, &[7], || {
-            fs::write(part(dir, 7, "action"), "/bin/half\n")?;
+            fs::write(slot_file(dir, 7, "action"), "/bin/half\n")?;
             mode(dir, 0o500);
             Err(io::Error::other("stopped"))
         });
@@ -693,7 +692,7 @@ mod tests {
         history
             .record(dir, &[4, 9], || exchange(dir, 4, 9))
             .unwrap();
-        fs::write(part(dir, 9, "jpg"), "new art").unwrap();
+        fs::write(slot_file(dir, 9, "jpg"), "new art").unwrap();
         let refused = history.undo(dir).unwrap_err().to_string();
         assert_eq!(
             refused,
@@ -701,11 +700,11 @@ mod tests {
         );
         assert_eq!(slot(dir, 9), ["/bin/old\n", "new art", "-"]);
         assert_eq!(slot(dir, 4), ["-", "-", "-"]);
-        fs::remove_file(part(dir, 9, "jpg")).unwrap();
+        fs::remove_file(slot_file(dir, 9, "jpg")).unwrap();
         // Written in place, same length: still a change.
-        fs::write(part(dir, 9, "action"), "/bin/new\n").unwrap();
+        fs::write(slot_file(dir, 9, "action"), "/bin/new\n").unwrap();
         assert!(history.undo(dir).is_err());
-        fs::write(part(dir, 9, "action"), "/bin/old\n").unwrap();
+        fs::write(slot_file(dir, 9, "action"), "/bin/old\n").unwrap();
         assert_eq!(history.undo(dir).unwrap().unwrap().0, "Moved key 04 to 09");
         assert_eq!(slot(dir, 4), ["/bin/old\n", "-", "-"]);
     }
@@ -723,12 +722,12 @@ mod tests {
             .unwrap();
         let clip = Clipboard::copy(dir, 9, "old".into()).unwrap();
         for ext in ["action", "jpg"] {
-            assert_eq!(fs::metadata(part(dir, 9, ext)).unwrap().nlink(), 1);
+            assert_eq!(fs::metadata(slot_file(dir, 9, ext)).unwrap().nlink(), 1);
         }
         let mut file = fs::OpenOptions::new()
             .write(true)
             .truncate(true)
-            .open(part(dir, 9, "action"))
+            .open(slot_file(dir, 9, "action"))
             .unwrap();
         file.write_all(b"/bin/edited-in-place\n").unwrap();
         drop(file);
@@ -737,7 +736,7 @@ mod tests {
             .unwrap();
         assert_eq!(slot(dir, 12), ["/bin/old\n", "jpg4", "-"]);
         assert_eq!(
-            fs::read_to_string(part(&history.steps[0].path, 4, "action")).unwrap(),
+            fs::read_to_string(slot_file(&history.steps[0].path, 4, "action")).unwrap(),
             "/bin/old\n"
         );
     }
@@ -750,9 +749,9 @@ mod tests {
         fs::create_dir(dir.join("art")).unwrap();
         fs::write(dir.join("art/play.jpg"), "PLAY").unwrap();
         fill(dir, 4, ["/bin/four\n", "-", "-"]);
-        symlink("art/play.jpg", part(dir, 4, "jpg")).unwrap();
+        symlink("art/play.jpg", slot_file(dir, 4, "jpg")).unwrap();
         fill(dir, 7, ["/bin/seven\n", "jpg7", "-"]);
-        symlink("missing.jpg", part(dir, 8, "jpg")).unwrap();
+        symlink("missing.jpg", slot_file(dir, 8, "jpg")).unwrap();
         let clip = Clipboard::copy(dir, 4, "four".into()).unwrap();
         let mut history = History::default();
         history
@@ -760,7 +759,7 @@ mod tests {
             .unwrap();
         assert_eq!(slot(dir, 7), ["/bin/four\n", "PLAY", "-"]);
         assert!(
-            !fs::symlink_metadata(part(dir, 7, "jpg"))
+            !fs::symlink_metadata(slot_file(dir, 7, "jpg"))
                 .unwrap()
                 .is_symlink()
         );
@@ -772,7 +771,7 @@ mod tests {
             .record(dir, &[8, 10], || exchange(dir, 8, 10))
             .unwrap();
         assert_eq!(
-            fs::read_link(part(dir, 10, "jpg")).unwrap(),
+            fs::read_link(slot_file(dir, 10, "jpg")).unwrap(),
             Path::new("missing.jpg")
         );
         assert!(Clipboard::copy(dir, 10, "broken".into()).is_err());
@@ -785,7 +784,7 @@ mod tests {
             history.undo(dir).unwrap().unwrap();
         }
         assert_eq!(
-            fs::read_link(part(dir, 8, "jpg")).unwrap(),
+            fs::read_link(slot_file(dir, 8, "jpg")).unwrap(),
             Path::new("missing.jpg")
         );
         assert_eq!(slot(dir, 4), ["/bin/four\n", "PLAY", "-"]);
@@ -802,7 +801,7 @@ mod tests {
         model::save_action(dir, 4, &["/bin/changed".into()]).unwrap();
         clip.paste(dir, 7).unwrap();
         assert_eq!(slot(dir, 7), ["/bin/four\n", "jpg4", "{\"kept\":4}"]);
-        fs::remove_file(part(dir, 4, "jpg")).unwrap();
+        fs::remove_file(slot_file(dir, 4, "jpg")).unwrap();
         let partial = Clipboard::copy(dir, 4, "four".into()).unwrap();
         partial.paste(dir, 7).unwrap();
         assert_eq!(slot(dir, 7), ["/bin/changed\n", "-", "{\"kept\":4}"]);
