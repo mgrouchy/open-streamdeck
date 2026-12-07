@@ -1,0 +1,398 @@
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+    panic,
+    process::{Command, Stdio},
+    ptr,
+    sync::{
+        Once, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Char(char),
+    Paste(String),
+    Enter,
+    Esc,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Backspace,
+    Delete,
+    Save,
+    ClearLine,
+    Interrupt,
+    Click(usize, usize),
+    Resize,
+    Other,
+}
+
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct Kevent {
+    ident: u64,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: i64,
+    udata: u64,
+    ext: [u64; 2],
+}
+const _: () = assert!(size_of::<Kevent>() == 48);
+#[repr(C)]
+struct Timespec {
+    sec: i64,
+    nsec: i64,
+}
+const EVFILT_READ: i16 = -1;
+const EVFILT_SIGNAL: i16 = -6;
+const EV_ADD: u16 = 1;
+const SIGHUP: i32 = 1;
+const SIGTERM: i32 = 15;
+const SIGWINCH: i32 = 28;
+const SIG_IGN: usize = 1;
+const ESRCH: i32 = 3;
+// _IOR('t', 104, struct winsize): rows, columns, pixel width, pixel height.
+const TIOCGWINSZ: usize = 0x40087468;
+// Long enough for a terminal's escape sequence to arrive, short enough to feel immediate.
+const ESC_WAIT: Timespec = Timespec {
+    sec: 0,
+    nsec: 45_000_000,
+};
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+unsafe extern "C" {
+    fn kqueue() -> i32;
+    fn kevent64(
+        kq: i32,
+        changes: *const Kevent,
+        n: i32,
+        events: *mut Kevent,
+        count: i32,
+        flags: u32,
+        timeout: *const Timespec,
+    ) -> i32;
+    fn ioctl(fd: i32, request: usize, ...) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+pub fn size() -> (usize, usize) {
+    let mut winsize = [0u16; 4];
+    let rc = unsafe { ioctl(1, TIOCGWINSZ, winsize.as_mut_ptr()) };
+    if rc == 0 && winsize[0] > 0 && winsize[1] > 0 {
+        (winsize[0] as usize, winsize[1] as usize)
+    } else {
+        (24, 80)
+    }
+}
+pub fn process_gone(pid: i32) -> bool {
+    pid > 0
+        && unsafe { kill(pid, 0) } != 0
+        && io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+}
+fn stty(args: &[&str]) -> io::Result<String> {
+    let out = Command::new("/bin/stty")
+        .args(args)
+        .stdin(Stdio::inherit())
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other("cannot configure terminal"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+pub fn output(s: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(s.as_bytes())?;
+    out.flush()
+}
+
+// Process-wide so the panic hook can restore the terminal when release builds abort.
+static ORIGINAL: OnceLock<String> = OnceLock::new();
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+const STOP: [i32; 2] = [SIGHUP, SIGTERM];
+
+fn restore() -> io::Result<()> {
+    if !ACTIVE.swap(false, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let mut restore = String::new();
+    super::graphics::clear(&mut restore);
+    restore.push_str("\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l");
+    let out = output(&restore);
+    if let Some(original) = ORIGINAL.get() {
+        stty(&[original])?;
+    }
+    out
+}
+
+pub struct Terminal {
+    queue: OwnedFd,
+    input: File,
+    pending: Vec<u8>,
+    stopped: bool,
+    dispositions: [usize; 2],
+}
+impl Terminal {
+    pub fn enter() -> io::Result<Self> {
+        static HOOK: Once = Once::new();
+        HOOK.call_once(|| {
+            let default = panic::take_hook();
+            panic::set_hook(Box::new(move |info| {
+                let _ = restore();
+                default(info)
+            }))
+        });
+        if ORIGINAL.get().is_none() {
+            let _ = ORIGINAL.set(stty(&["-g"])?);
+        }
+        let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let fd = unsafe { kqueue() };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+        // Sleep until stdin or a signal; no idle redraw timer or signal handler.
+        let watch = |ident: u64, filter| Kevent {
+            ident,
+            filter,
+            flags: EV_ADD,
+            ..Default::default()
+        };
+        let changes = [
+            watch(input.as_raw_fd() as u64, EVFILT_READ),
+            watch(SIGWINCH as u64, EVFILT_SIGNAL),
+            watch(SIGHUP as u64, EVFILT_SIGNAL),
+            watch(SIGTERM as u64, EVFILT_SIGNAL),
+        ];
+        let n = changes.len() as i32;
+        if unsafe { kevent64(fd, changes.as_ptr(), n, ptr::null_mut(), 0, 0, ptr::null()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // kqueue still reports ignored signals, so stop requests arrive as events.
+        let dispositions = STOP.map(|sig| unsafe { signal(sig, SIG_IGN) });
+        let mut t = Self {
+            queue,
+            input,
+            pending: vec![],
+            stopped: false,
+            dispositions,
+        };
+        t.resume()?;
+        Ok(t)
+    }
+    pub fn resume(&mut self) -> io::Result<()> {
+        ACTIVE.store(true, Ordering::SeqCst);
+        stty(&["raw", "-echo"])?;
+        output("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h")
+    }
+    fn wait(&self, timeout: Option<&Timespec>) -> io::Result<Option<Kevent>> {
+        let mut ev = Kevent::default();
+        let timeout = timeout.map_or(ptr::null(), |t| t as *const _);
+        loop {
+            let fd = self.queue.as_raw_fd();
+            match unsafe { kevent64(fd, ptr::null(), 0, &mut ev, 1, 0, timeout) } {
+                n if n > 0 => return Ok(Some(ev)),
+                0 => return Ok(None),
+                _ => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    pub fn event(&mut self) -> io::Result<Event> {
+        loop {
+            if self.stopped {
+                return Err(io::Error::other("stopped by signal"));
+            }
+            if let Some((event, used)) = parse(&self.pending) {
+                self.pending.drain(..used);
+                return Ok(event);
+            }
+            let lone_esc = self.pending == [27];
+            let Some(ev) = self.wait(lone_esc.then_some(&ESC_WAIT))? else {
+                self.pending.clear();
+                return Ok(Event::Esc);
+            };
+            if ev.filter == EVFILT_SIGNAL {
+                if ev.ident == SIGWINCH as u64 {
+                    return Ok(Event::Resize);
+                }
+                self.stopped = true;
+                continue;
+            }
+            let mut buf = [0; 4096];
+            let n = self.input.read(&mut buf)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.pending.extend_from_slice(&buf[..n]);
+        }
+    }
+}
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = restore();
+        for (sig, old) in STOP.into_iter().zip(self.dispositions) {
+            unsafe { signal(sig, old) };
+        }
+    }
+}
+
+// Returns the next event and bytes consumed, or None until more input arrives.
+fn parse(buf: &[u8]) -> Option<(Event, usize)> {
+    let &b = buf.first()?;
+    Some(match b {
+        27 => match buf.get(1)? {
+            b'[' => {
+                if let Some(body) = buf.strip_prefix(PASTE_START) {
+                    let end = body.windows(PASTE_END.len()).position(|w| w == PASTE_END)?;
+                    let text = String::from_utf8_lossy(&body[..end]).into_owned();
+                    return Some((
+                        Event::Paste(text),
+                        PASTE_START.len() + end + PASTE_END.len(),
+                    ));
+                }
+                let Some(len) = buf[2..].iter().position(|c| !(0x20..0x40).contains(c)) else {
+                    return (buf.len() > 64).then_some((Event::Other, buf.len()));
+                };
+                let last = buf[2 + len];
+                if (0x40..=0x7e).contains(&last) {
+                    (sequence(&buf[2..=2 + len]), 3 + len)
+                } else {
+                    (Event::Other, 2 + len)
+                }
+            }
+            b'O' => (sequence(buf.get(2..3)?), 3),
+            27 => (Event::Esc, 1),
+            _ => (Event::Other, 2),
+        },
+        b'\r' | b'\n' => (Event::Enter, 1),
+        127 | 8 => (Event::Backspace, 1),
+        3 | 4 => (Event::Interrupt, 1),
+        19 => (Event::Save, 1),
+        21 => (Event::ClearLine, 1),
+        32..=126 => (Event::Char(b as char), 1),
+        0xc2..=0xf4 => {
+            let n = match b {
+                0xc2..0xe0 => 2,
+                0xe0..0xf0 => 3,
+                _ => 4,
+            };
+            if buf[1..].iter().take(n - 1).any(|c| c & 0xc0 != 0x80) {
+                return Some((Event::Other, 1));
+            }
+            let decoded = std::str::from_utf8(buf.get(..n)?).ok();
+            decoded
+                .and_then(|s| s.chars().next())
+                .map_or((Event::Other, 1), |c| (Event::Char(c), n))
+        }
+        _ => (Event::Other, 1),
+    })
+}
+fn sequence(s: &[u8]) -> Event {
+    match s {
+        b"A" => Event::Up,
+        b"B" => Event::Down,
+        b"C" => Event::Right,
+        b"D" => Event::Left,
+        b"H" | b"1~" => Event::Home,
+        b"F" | b"4~" => Event::End,
+        b"3~" => Event::Delete,
+        _ => {
+            let Some(body) = s
+                .strip_prefix(b"<")
+                .and_then(|x| x.strip_suffix(b"M"))
+                .and_then(|x| std::str::from_utf8(x).ok())
+            else {
+                return Event::Other;
+            };
+            let mut v = body.split(';');
+            match (
+                v.next(),
+                v.next().and_then(|s| s.parse::<u16>().ok()),
+                v.next().and_then(|s| s.parse::<u16>().ok()),
+                v.next(),
+            ) {
+                (Some("0"), Some(x), Some(y), None) if x > 0 && y > 0 => {
+                    Event::Click(x.into(), y.into())
+                }
+                (Some("64"), _, _, None) => Event::Up,
+                (Some("65"), _, _, None) => Event::Down,
+                _ => Event::Other,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(chunks: &[&[u8]]) -> Vec<Event> {
+        let mut pending = vec![];
+        let mut events = vec![];
+        for chunk in chunks {
+            pending.extend_from_slice(chunk);
+            while let Some((event, used)) = parse(&pending) {
+                pending.drain(..used);
+                events.push(event);
+            }
+        }
+        assert!(pending.is_empty(), "left {pending:?}");
+        events
+    }
+
+    #[test]
+    fn reassembles_sequences_split_across_reads() {
+        assert_eq!(
+            feed(&[
+                b"\x1b",
+                b"[<0;1",
+                b"2;7",
+                b"M\x1b[<0;12;7m\x1b",
+                b"[A",
+                b"\x1bO",
+                b"B"
+            ]),
+            [Event::Click(12, 7), Event::Other, Event::Up, Event::Down]
+        );
+        assert_eq!(feed(&[b"\x1b[3", b"~x"]), [Event::Delete, Event::Char('x')]);
+        assert_eq!(parse(b"\x1b"), None);
+        assert_eq!(parse(b"\x1b\x1b[A"), Some((Event::Esc, 1)));
+        assert_eq!(parse(b"\x1bq"), Some((Event::Other, 2)));
+    }
+
+    #[test]
+    fn validates_utf8_without_waiting_on_bad_continuations() {
+        assert_eq!(
+            feed(&[b"\xc3", b"\xa9\xe2\x82", b"\xac"]),
+            [Event::Char('é'), Event::Char('€')]
+        );
+        assert_eq!(feed(&[b"\xc3a"]), [Event::Other, Event::Char('a')]);
+        assert_eq!(
+            feed(&[b"\xe0\x80\x80"]),
+            [Event::Other, Event::Other, Event::Other]
+        );
+        assert_eq!(parse(b"\xf0\x9f"), None);
+    }
+
+    #[test]
+    fn paste_is_text_even_when_split() {
+        assert_eq!(
+            feed(&[b"\x1b[20", b"0~run\r", b"caf\xc3", b"\xa9\x1b[20", b"1~\r"]),
+            [Event::Paste("run\rcafé".into()), Event::Enter]
+        );
+        assert_eq!(parse(b"\x1b[200~partial"), None);
+    }
+}

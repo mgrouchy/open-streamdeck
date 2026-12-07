@@ -1,0 +1,91 @@
+# Isolated macOS PTY; invoked by cargo test with a stub controller.
+set timeout 5
+log_user 0
+match_max -d 200000
+set stty_init "rows 40 columns 120"
+lassign $argv case bin
+set lib "$env(HOME)/Library/Application Support/open-streamdeck"
+proc see {text} {
+    expect -exact $text {return $expect_out(buffer)} timeout {error "timed out waiting for: $text"} eof {error "unexpected EOF waiting for: $text"}
+}
+proc click {x y} {send -- "\033\[<0;${x};${y}M\033\[<0;${x};${y}m"}
+proc equal {value expected} {if {$value ne $expected} {error "expected <$expected>, got <$value>"}}
+proc readfile {path} {set f [open $path r];set s [read $f];close $f;return $s}
+proc putfile {path s} {set f [open $path w];puts -nonewline $f $s;close $f}
+proc done {} {expect eof;equal [lindex [wait] 3] 0}
+if {$case eq "new"} {
+    spawn $bin
+    see "No profiles yet."
+    click 4 36;see "New profile name";send -- "Desk A\r"
+    see "s Start deck"
+    click 22 10
+    set patch [see "KEY  02"]
+    if {[string length $patch] > 4096 || [string first "\033\[2J" $patch] >= 0} {error "selection painted a full frame"}
+    click 16 38;see "App name";send -- "Finder";click 3 37;see "Saved"
+    set path "$lib/Desk A/02.action"
+    equal [readfile $path] "/usr/bin/open\n-a\nFinder\n"
+    click 4 38;see "Executable first";see "Finder"
+    click 10 38;send -- "\025Notes";send -- "\033";see "Cancelled; no changes"
+    equal [readfile $path] "/usr/bin/open\n-a\nFinder\n"
+    send -- "a";see "Executable first";click 5 38;send -- "\025Notes";click 3 39;see "Saved"
+    equal [readfile $path] "/usr/bin/open\n-a\nNotes\n"
+    send -- "p";see "Desk A";send -- "n";see "New profile name";send -- "Desk A\r";see "already exists";send -- "\033";see "Desk A"
+    click 5 7;see "Workspace";see "Desk A";see "q Quit"
+    exec /bin/stty -f $spawn_out(slave,name) rows 24 columns 80
+    see "Workspace";see "Desk A";see "q Quit"
+    click 20 8;see "Key 02: /usr/bin/open | -a | Notes"
+    send -- "q";see "\033\[?1006l";done
+} elseif {$case eq "art"} {
+    set path "$lib/Artwork"
+    file mkdir $path
+    file copy example/01.jpg "$path/01.jpg"
+    set env(DECK_BUILDER_GRAPHICS) kitty
+    spawn $bin edit $path
+    see "a=T,f=24,s=72,v=72";see "s Start deck"
+    send -- "l";set selection [see "KEY  02"]
+    if {[string first "a=T," $selection] >= 0} {error "retransmitted bitmap on navigation"}
+    send -- "p";see "a=d,d=I";see "Artwork";send -- "q";see "a=T,f=24";send -- "q";see "a=d,d=I";done
+    set env(DECK_BUILDER_GRAPHICS) blocks
+    spawn $bin edit $path
+    set frame [see "s Start deck"]
+    if {[string first "a=T," $frame] >= 0 || [string first "▀" $frame] < 0} {error "expected character fallback"}
+    exec kill -TERM [exp_pid];see "\033\[?2004l\033\[?1006l";see "stopped by signal"
+    expect eof;equal [lindex [wait] 3] 1
+} else {
+    set path "$lib/Broken"
+    file mkdir $path
+    putfile "$path/03.action" "relative\nkeep me\n"
+    putfile "$path/03.jpg" "invalid"
+    putfile "$path/04.action" "/bin/echo\nhealthy\n"
+    putfile "$path/MIGRATION.txt" "Page 1 -> .\n01 \[0,0\] UNSUPPORTED (inactive): plugin.test | blank icon\n"
+    spawn $bin
+    see "Broken";send -- "\r";see "plugin.test"
+    send -- "lll";see "healthy";send -- "s";see "Start blocked: repair or remove invalid data on key 03"
+    send -- "a";see "relative";send -- "\025\033\[200~/bin/echo\rpasted\033\[201~\023";see "Saved"
+    equal [readfile "$path/03.action"] "/bin/echo\npasted\nkeep me\n"
+    send -- "s";see "Start blocked:";send -- "d";see "Type action or icon";send -- "icon\r";see "Saved"
+    equal [file exists "$path/03.jpg"] 0
+    send -- "s";see "Type run";send -- "\033";see "Start cancelled";equal [file exists "$env(HOME)/launched"] 0
+    send -- "s";see "Type run"
+    putfile "$path/05.action" "external edit\n"
+    send -- "run\r";see "Start blocked: repair or remove invalid data on key 05"
+    equal [file exists "$env(HOME)/launched"] 0
+    send -- "d";see "Type action or icon";send -- "action\r";see "Saved"
+    putfile "$env(HOME)/reject" ""
+    send -- "s";see "Type run";send -- "run\r";see "Start blocked: page-02.action: unreachable page"
+    equal [file exists "$env(HOME)/launched"] 0
+    equal [readfile "$env(HOME)/checked"] "check\n[file normalize $path]\n"
+    file delete "$env(HOME)/reject"
+    send -- "s";see "Type run";send -- "\033\[200~run\r\033\[201~";see "01: run";send -- "\033";see "Start cancelled"
+    equal [file exists "$env(HOME)/launched"] 0
+    send -- "s";see "Type run";send -- "run\r";see "\033\[?1006l";done
+    equal [readfile "$env(HOME)/launched"] "2\nrun\n[file normalize $path]\n"
+
+    file delete "$env(HOME)/launched"
+    spawn $bin edit $path
+    see "s Start deck";click 78 38;see "daemon (background)"
+    send -- "enable\r";see "Type run or daemon, or cancel"
+    equal [file exists "$env(HOME)/launched"] 0
+    send -- "\025daemon\r";see "\033\[?1006l";done
+    equal [readfile "$env(HOME)/launched"] "3\ndaemon\nstart\n[file normalize $path]\n"
+}

@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+usage() { echo 'usage: tools/install-skill claude|codex|pi|all' >&2; exit 2; }
+[ "$#" = 1 ] || usage
+src=$(CDPATH= cd -- "$(dirname -- "$0")/../skills/streamdeck-key" && pwd -P)
+stage=
+trap '[ -z "$stage" ] || rm -rf -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+install_into() {
+    dest=$1/streamdeck-key
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if [ -d "$dest" ] && diff -qr "$src" "$dest" >/dev/null; then
+            echo "Already installed: $dest"
+            return
+        fi
+        echo "Cannot install at $dest; refusing to overwrite." >&2
+        exit 1
+    fi
+    if ! mkdir -p -- "$1" || ! stage=$(/usr/bin/mktemp -d "$1/.streamdeck-key.XXXXXXXX"); then
+        echo "Cannot create a directory in $1; check its permissions." >&2
+        exit 1
+    fi
+    # Stage beside the destination so a failed copy never leaves a partial install.
+    if ! cp -R "$src/." "$stage/"; then
+        echo "Copy into $1 failed; nothing installed." >&2
+        exit 1
+    fi
+    chmod -- "$(umask -S)" "$stage"
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] || { echo "$dest appeared during install; refusing to overwrite." >&2; exit 1; }
+    mv -- "$stage" "$dest"
+    stage=
+    echo "Installed $dest"
+}
+case $1 in
+    claude) install_into "$HOME/.claude/skills" ;;
+    codex|pi) install_into "$HOME/.agents/skills" ;;
+    all) install_into "$HOME/.claude/skills"; install_into "$HOME/.agents/skills" ;;
+    *) usage ;;
+esac

@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+umask 077
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+[ "$#" -ge 3 ] || fail 'usage: add-key PROFILE NN /absolute/executable [literal argument ...]'
+profile=$1 slot=$2
+shift 2
+case $slot in 0[1-9]|1[0-5]) ;; *) fail 'expected slot 01 through 15' ;; esac
+case $1 in /*) ;; *) fail 'expected an absolute executable path' ;; esac
+[ -f "$1" ] && [ -x "$1" ] || fail "not executable: $1"
+cr=$(printf '\r')
+for arg do
+    case $arg in *'
+'*|*"$cr"*) fail 'one literal argument per line; CR and LF are not supported' ;; esac
+done
+
+controller=${OPEN_STREAMDECK:-$(command -v open-streamdeck || :)}
+case $controller in /*) ;; *) fail 'set OPEN_STREAMDECK to the absolute path of the trusted controller binary' ;; esac
+
+CDPATH= cd -P -- "$profile" || exit 1
+case "$PWD/" in *.[sS][dD][pP][rR][oO][fF][iI][lL][eE]/*) fail 'edit an imported native copy, not an Elgato profile' ;; esac
+# Refuse to turn an unrelated directory (including the library root) into a layout.
+native=no
+for entry in .deck-profile MIGRATION.txt 0[1-9].action 1[0-5].action 0[1-9].jpg 1[0-5].jpg; do
+    if [ -f "$entry" ]; then native=yes; break; fi
+done
+case ${PWD##*/} in page-[0-9][0-9]*) [ ! -f ../MIGRATION.txt ] || native=yes ;; esac
+[ "$native" = yes ] || fail 'not a recognized native layout; select a profile or create one in deck-builder'
+dest=$slot.action
+[ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "$dest already exists; no changes"
+"$controller" check .
+# kill -9 skips the trap below. Sweep this helper's own stage dirs once they are a day
+# old, removing only staged action files; anything else keeps the directory in place.
+/usr/bin/find . -maxdepth 1 -type d -name '.streamdeck-key.*' -mmin +1440 -exec sh -c '
+    for d do rm -f -- "$d"/[01][0-9].action; rmdir -- "$d" 2>/dev/null || :; done' sh {} + || :
+stage=$(/usr/bin/mktemp -d .streamdeck-key.XXXXXXXX)
+trap 'rm -f -- "$stage/$dest"; rmdir -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+printf '%s\n' "$@" > "$stage/$dest"
+"$controller" check "$stage"
+# link(2) publishes the complete file only if the exact destination is absent.
+/bin/link "$stage/$dest" "$dest"
+printf 'Created %s/%s\n' "$PWD" "$dest"
