@@ -235,6 +235,35 @@ pub fn describe(binding: &Binding) -> Described {
             let sentence = format!("Presses {words} ({symbols}) on this Mac.");
             same(symbols, sentence)
         }
+        Binding::Text(lines) => {
+            let text = lines.join("\n");
+            let body = text.trim_end_matches('\n').replace('\n', " ⏎ ");
+            let mut shown: String = body.chars().take(40).collect();
+            if shown.len() < body.len() {
+                shown.push('…');
+            }
+            let enter = if text.ends_with('\n') {
+                ", then presses Return"
+            } else {
+                ""
+            };
+            said("Type text", "Text", format!("Types “{shown}”{enter}."))
+        }
+        Binding::Media(key) => {
+            let caption = match key {
+                "play" => "Play / pause",
+                "next" => "Next track",
+                "previous" => "Previous track",
+                "volume-up" => "Volume up",
+                "volume-down" => "Volume down",
+                _ => "Mute",
+            };
+            said(
+                caption,
+                caption,
+                format!("Sends the {caption} media key to whatever app is playing."),
+            )
+        }
         Binding::Audio(c) => {
             let side = if c.input { "input" } else { "output" };
             match c.operation {

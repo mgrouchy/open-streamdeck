@@ -119,6 +119,16 @@ pub fn plugin_dir(name: &str) -> Option<PathBuf> {
     plugin_name(name).then(|| base.join(name))
 }
 
+// Media key names and their macOS NX_KEYTYPE codes.
+pub const MEDIA_KEYS: [(&str, u32); 6] = [
+    ("play", 16),
+    ("next", 17),
+    ("previous", 18),
+    ("volume-up", 0),
+    ("volume-down", 1),
+    ("mute", 7),
+];
+
 pub const MODIFIERS: [(&str, u64); 4] = [
     ("command", 0x10_0000),
     ("control", 0x4_0000),
@@ -156,6 +166,10 @@ pub enum Binding<'a> {
         code: u16,
         flags: u64,
     },
+    // Text to type: the lines after the command, joined by newlines, each typed as Return.
+    Text(&'a [String]),
+    // A system media key, one of MEDIA_KEYS.
+    Media(&'a str),
     // "deck:live" when live; args are the lines after the name.
     Plugin {
         name: &'a str,
@@ -187,6 +201,16 @@ impl<'a> Binding<'a> {
                     live: cmd == "deck:live",
                     args,
                 }
+            }
+            // The joined text, newlines included, must be 1 to 4096 bytes.
+            [cmd, text @ ..]
+                if cmd == "deck:text"
+                    && (2..=4097).contains(&text.iter().map(|l| l.len() + 1).sum::<usize>()) =>
+            {
+                Self::Text(text)
+            }
+            [cmd, key] if cmd == "deck:media" && MEDIA_KEYS.iter().any(|(k, _)| k == key) => {
+                Self::Media(key)
             }
             [cmd, code, mods @ ..] if cmd == "deck:key" => {
                 let (code, flags) = key_chord(code, mods)?;
@@ -268,6 +292,8 @@ mod tests {
                 },
             ),
             ("deck:key\n0", Binding::Key { code: 0, flags: 0 }),
+            ("deck:media\nplay", Binding::Media("play")),
+            ("deck:media\nvolume-down", Binding::Media("volume-down")),
             (
                 "deck:key\n127",
                 Binding::Key {
@@ -296,6 +322,22 @@ mod tests {
             })
         );
         assert_eq!(Binding::parse(&exec), Some(Binding::Exec(&exec)));
+        for (text, typed) in [
+            ("deck:text\nhello", &["hello"][..]),
+            ("deck:text\nhi there\n\n", &["hi there", ""]),
+            ("deck:text\n\n\n", &["", ""]),
+        ] {
+            let args = lines(text);
+            assert_eq!(
+                Binding::parse(&args),
+                Some(Binding::Text(&args[1..])),
+                "{text}"
+            );
+            assert_eq!(args[1..], *typed);
+        }
+        let long = |n| lines(&format!("deck:text\n{}", "x".repeat(n)));
+        assert!(Binding::parse(&long(4096)).is_some());
+        assert!(Binding::parse(&long(4097)).is_none());
         let Some(Binding::Audio(control)) = Binding::parse(&audio) else {
             panic!("expected an audio binding");
         };
@@ -325,6 +367,11 @@ mod tests {
             "deck:page\nfolder-01",
             "deck:page\npage-02\nextra",
             "deck:folder\n.",
+            "deck:text",
+            "deck:text\n\n",
+            "deck:media",
+            "deck:media\nstop",
+            "deck:media\nplay\nnext",
             "deck:folder\npage-02",
             "deck:profile",
             "deck:profile\nnot-a-uuid",

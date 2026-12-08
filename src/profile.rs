@@ -450,12 +450,10 @@ impl Key {
                 profile.into(),
                 Mode::Action,
             ),
-            Binding::Key { .. } => (
-                helper("deck-key")?,
-                &action[1..],
-                profile.into(),
-                Mode::Action,
-            ),
+            // deck-key reads the whole action with the shared grammar.
+            Binding::Key { .. } | Binding::Text(_) | Binding::Media(_) => {
+                (helper("deck-key")?, action, profile.into(), Mode::Action)
+            }
             Binding::Exec(args) => (
                 PathBuf::from(&args[0]),
                 &args[1..],
