@@ -7,7 +7,9 @@ use crate::{
 };
 use ffi::*;
 use open_streamdeck::layout::{KEYS, LOG_STARTED};
-use std::{collections::HashMap, io::Read, os::fd::AsRawFd, process::ChildStdout, ptr, slice};
+use std::{
+    collections::HashMap, fs::File, io::Read, os::fd::AsRawFd, process::ChildStdout, ptr, slice,
+};
 
 struct Controller {
     profile: Option<Active>,
@@ -16,6 +18,8 @@ struct Controller {
     // failed write and only unplugging removes it, so the next repaint of any kind
     // redraws every key on every deck.
     stale: bool,
+    // The launchd log, trimmed after the events that start actions or plugins.
+    log: Option<File>,
 }
 
 fn display(device: Ref, profile: &Active, changed: u16) -> bool {
@@ -51,6 +55,10 @@ impl Controller {
                 self.stale |= !display(*device, p, changed);
             }
         }
+    }
+
+    fn trim_log(&self) {
+        self.log.iter().for_each(crate::daemon::trim);
     }
 
     fn music_state(&mut self, playing: bool) {
@@ -134,6 +142,7 @@ extern "C" fn reload(context: Ref) {
             Ok(changed) => {
                 ctl.repaint(changed);
                 ctl.attach();
+                ctl.trim_log();
                 eprintln!("Reloaded the active page");
             }
             Err(e) => eprintln!("reload failed, keeping the page as it was: {e}"),
@@ -229,6 +238,7 @@ extern "C" fn input(
     });
     ctl.repaint(changed.unwrap_or(0));
     ctl.attach();
+    ctl.trim_log();
 }
 
 fn match_mk2(manager: Ref) {
@@ -273,13 +283,14 @@ pub fn present() -> usize {
     }
 }
 
-pub fn run(profile: Option<Active>) -> Result<(), String> {
+pub fn run(profile: Option<Active>, log: Option<File>) -> Result<(), String> {
     // A controller with a profile seizes the deck; listen only watches it.
     let managed = profile.is_some();
     let mut ctl = Controller {
         profile,
         devices: HashMap::new(),
         stale: false,
+        log,
     };
     let context = (&raw mut ctl).cast();
     // Context outlives the manager. No callbacks are scheduled on other threads.

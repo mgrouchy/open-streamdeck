@@ -9,7 +9,7 @@ fn run() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [mode, rest @ ..] if mode == "daemon" => daemon::run(rest),
-        [mode] if mode == "listen" => hid::run(None),
+        [mode] if mode == "listen" => hid::run(None, None),
         [mode, rest @ ..] if mode == "doctor" && rest.len() <= 1 => {
             daemon::doctor(rest.first().map(Path::new))
         }
@@ -19,8 +19,9 @@ fn run() -> Result<(), String> {
                 println!("Profile OK: {} page(s) reachable", profile::check(path)?);
                 Ok(())
             } else {
-                daemon::trim_log();
-                hid::run(Some(profile::Active::new(path, profile::load(path)?)?))
+                let log = daemon::log();
+                log.iter().for_each(daemon::trim);
+                hid::run(Some(profile::Active::new(path, profile::load(path)?)?), log)
             }
         }
         _ => Err(format!(

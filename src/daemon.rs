@@ -143,21 +143,20 @@ fn log_path(home: &Path) -> PathBuf {
     home.join("Library/Logs/open-streamdeck/controller.log")
 }
 
-// launchd appends forever. Start over when a new controller inherits a large log.
-pub fn trim_log() {
+// The controller log, when stderr is it. launchd appends forever, and actions and
+// plugins write their own stderr there too.
+pub fn log() -> Option<fs::File> {
     use std::os::{fd::AsFd, unix::fs::MetadataExt};
-    let Ok(log) = home().map(|h| log_path(&h)) else {
-        return;
-    };
-    if let (Ok(log), Ok(fd)) = (fs::metadata(log), io::stderr().as_fd().try_clone_to_owned()) {
-        let file = fs::File::from(fd);
-        if file
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.ino() == log.ino() && m.dev() == log.dev())
-            && log.len() > 1 << 20
-        {
-            let _ = file.set_len(0);
-        }
+    let log = fs::metadata(log_path(&home().ok()?)).ok()?;
+    let file = fs::File::from(io::stderr().as_fd().try_clone_to_owned().ok()?);
+    let m = file.metadata().ok()?;
+    (m.is_file() && m.ino() == log.ino() && m.dev() == log.dev()).then_some(file)
+}
+
+// Start the log over once it is large. One fstat, so it can run after every press.
+pub fn trim(log: &fs::File) {
+    if log.metadata().is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = log.set_len(0);
     }
 }
 
@@ -426,6 +425,25 @@ mod tests {
         assert!(enable_login(&home, &plist).is_err());
         assert!(disable_login(&home).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "user plist");
+    }
+
+    #[test]
+    fn log_starts_over_only_past_one_mebibyte() {
+        let dir = open_streamdeck::testing::TempDir::new("deck-trim-test");
+        let path = dir.join("log");
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        log.set_len(1 << 20).unwrap();
+        trim(&log);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 1 << 20);
+        (&log).write_all(b"x").unwrap();
+        trim(&log);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        (&log).write_all(b"after\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after\n");
     }
 
     #[test]
