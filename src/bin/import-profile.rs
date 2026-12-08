@@ -121,7 +121,8 @@ fn slot(position: &str) -> Option<usize> {
 
 struct Mapping {
     definition: String,
-    music_icon: Option<&'static str>,
+    // Art from an installed Elgato plugin, relative to Elgato's Plugins directory.
+    icon: Option<String>,
     // The literal path or URL an Open, Website or Soundboard key launches.
     launches: Option<String>,
 }
@@ -130,7 +131,7 @@ impl Mapping {
     fn plain(definition: String) -> Self {
         Self {
             definition,
-            music_icon: None,
+            icon: None,
             launches: None,
         }
     }
@@ -234,7 +235,7 @@ fn music(id: &str) -> Option<Mapping> {
     };
     Some(Mapping {
         definition: format!("/usr/bin/osascript\n-e\ntell application \"Music\" to {command}\n"),
-        music_icon: Some(icon),
+        icon: Some(format!("com.elgato.applemusic.sdPlugin/Images/{icon}.png")),
         launches: None,
     })
 }
@@ -355,6 +356,13 @@ fn known(id: &str) -> Known {
             UNVERIFIED,
         ),
         "com.nuagic.myip.action" => (None, "requires live IP plugin"),
+        "com.kolaborate.meeting-controls.reaction" => {
+            (None, "Meet reactions have no keyboard shortcut")
+        }
+        _ if id.starts_with("com.kolaborate.meeting-controls.") => (
+            None,
+            "install the repository's plugins/meeting to map this key, then reimport",
+        ),
         "com.elgato.streamdeck.system.text" => {
             (None, "clipboard and text-mode semantics not implemented")
         }
@@ -582,12 +590,9 @@ impl Importer {
         let image = if let Some(path) = &custom {
             asset(dir, Path::new(path))
         } else {
-            mapped.and_then(|m| m.music_icon).and_then(|name| {
-                asset(
-                    &self.plugins,
-                    Path::new(&format!("com.elgato.applemusic.sdPlugin/Images/{name}.png")),
-                )
-            })
+            mapped
+                .and_then(|m| m.icon.as_deref())
+                .and_then(|icon| asset(&self.plugins, Path::new(icon)))
         };
         if image.is_some_and(|p| open_streamdeck::artwork::panel_jpeg(&p, jpg).is_ok()) {
             Art::Static

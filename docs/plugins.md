@@ -10,7 +10,7 @@ notify
 Build finished
 ```
 
-The second line is the plugin name (lowercase letters, digits and hyphens); every following line is passed to `run` as one literal argument. The repository's `plugins/` directory has examples to copy: `notify` (arguments), `toggle` (draws on its key), `clock` (a live key), `shortcut` (runs a macOS Shortcut) and `home-assistant` (a web request with its token in the Keychain). Try one:
+The second line is the plugin name (lowercase letters, digits and hyphens); every following line is passed to `run` as one literal argument. The repository's `plugins/` directory has examples to copy: `notify` (arguments), `toggle` (draws on its key), `clock` (a live key), `shortcut` (runs a macOS Shortcut), `meeting` (Google Meet and Zoom controls) and `home-assistant` (a web request with its token in the Keychain). Try one:
 
 ```sh
 mkdir -p "$HOME/Library/Application Support/open-streamdeck/plugins"

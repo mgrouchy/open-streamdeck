@@ -1,4 +1,5 @@
 use super::{Manifest, Mapping};
+use open_streamdeck::layout::plugin_dir;
 
 // The Keynote plugin's own Action.scpt commands, one literal script line per argument.
 fn keynote(id: &str) -> Option<String> {
@@ -52,9 +53,35 @@ fn sound(page: &Manifest, key: &str) -> Option<Mapping> {
     Some(Mapping::launching(definition, &path))
 }
 
+// Kolaborate's Meet and Zoom keys, run by the repository's meeting plugin. Only mapped
+// when that plugin is installed, because check refuses a profile that names a missing one.
+fn meeting(page: &Manifest, key: &str, id: &str, installed: bool) -> Option<Mapping> {
+    let (verb, icon) = match id.strip_prefix("com.kolaborate.meeting-controls.")? {
+        "microphone" => ("mic", "microphone/toggleMicrophone"),
+        "camera" => ("camera", "camera/toggleCamera"),
+        "hand" => ("hand", "hand/raiseHand"),
+        "leave" => ("leave", "leave/leaveCall"),
+        _ => return None,
+    };
+    let settings = page.field(&format!("{key}.Settings"), "dictionary");
+    if !installed || settings.is_some_and(|keys| !keys.is_empty()) {
+        return None;
+    }
+    Some(Mapping {
+        icon: Some(format!(
+            "com.kolaborate.meeting-controls.sdPlugin/imgs/actions/{icon}.svg"
+        )),
+        ..Mapping::plain(format!("deck:plugin\nmeeting\n{verb}\n"))
+    })
+}
+
 pub(super) fn mapping(page: &Manifest, key: &str, id: &str) -> Option<Mapping> {
     if id == "com.elgato.streamdeck.soundboard.playaudio" {
         return sound(page, key);
+    }
+    if id.starts_with("com.kolaborate.meeting-controls.") {
+        let installed = plugin_dir("meeting").is_some_and(|dir| dir.join("run").is_file());
+        return meeting(page, key, id, installed);
     }
     if let Some(script) = keynote(id) {
         return Some(Mapping::plain(script));
@@ -154,6 +181,32 @@ mod tests {
 
     fn launches(page: &Manifest, key: &str, id: &str) -> Option<String> {
         mapping(page, key, id)?.launches
+    }
+
+    #[test]
+    fn meeting_keys_map_only_when_the_plugin_is_installed() {
+        let (_dir, page) = fixture(
+            "meeting",
+            r#"{"mic":{"Settings":{}},"bare":{},"set":{"Settings":{"x":1}},"react":{"Settings":{"reaction":"laugh"}}}"#,
+        );
+        let id = |name: &str| format!("com.kolaborate.meeting-controls.{name}");
+        let m = meeting(&page, "mic", &id("microphone"), true).unwrap();
+        assert_eq!(m.definition, "deck:plugin\nmeeting\nmic\n");
+        assert!(open_streamdeck::layout::arguments(&m.definition).is_ok());
+        assert_eq!(
+            m.icon.as_deref(),
+            Some(
+                "com.kolaborate.meeting-controls.sdPlugin/imgs/actions/microphone/toggleMicrophone.svg"
+            )
+        );
+        let verb = |key, name: &str| meeting(&page, key, &id(name), true).map(|m| m.definition);
+        assert_eq!(
+            verb("bare", "leave").as_deref(),
+            Some("deck:plugin\nmeeting\nleave\n")
+        );
+        assert_eq!(verb("set", "camera"), None);
+        assert_eq!(verb("react", "reaction"), None);
+        assert!(meeting(&page, "mic", &id("microphone"), false).is_none());
     }
 
     fn fixture(name: &str, json: &str) -> (TempDir, Manifest) {

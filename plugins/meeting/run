@@ -1,0 +1,109 @@
+#!/bin/sh
+# Meeting controls for Google Meet (in Dia, Chrome or Safari) and Zoom: brings the
+# meeting forward, sends its shortcut, then returns to the app you were in.
+# Bind with deck:plugin, meeting, then one of: mic camera hand leave.
+# Needs Accessibility (to send keys) and, once per browser, Automation permission.
+case $1 in
+mic | camera | hand | leave) verb=$1 ;;
+*)
+    echo 'usage: meeting mic|camera|hand|leave' >&2
+    exit 2
+    ;;
+esac
+
+osa() { /usr/bin/osascript "$@" 2>&1; }
+running() { /usr/bin/pgrep -xq "$1"; }
+previous=$(osa -e 'tell application "System Events" to return bundle identifier of first process whose frontmost is true')
+
+# A meeting URL ends in a code such as abc-defg-hij; the Meet home page does not.
+IS_MEET='on isMeet(u)
+    if u does not start with "https://meet.google.com/" or length of u < 36 then return false
+    return character 28 of u is "-" and character 33 of u is "-"
+end isMeet'
+
+# Focus the first Meet tab in a running browser. Prints "ok" when it found one.
+meet_tab() {
+    case $1 in
+    Dia) script='tell application "Dia"
+    repeat with w in windows
+        repeat with t in tabs of w
+            if my isMeet(URL of t) then
+                focus t
+                return "ok"
+            end if
+        end repeat
+    end repeat
+end tell' ;;
+    "Google Chrome") script='tell application "Google Chrome"
+    repeat with w in windows
+        set i to 0
+        repeat with t in tabs of w
+            set i to i + 1
+            if my isMeet(URL of t) then
+                set active tab index of w to i
+                set index of w to 1
+                activate
+                return "ok"
+            end if
+        end repeat
+    end repeat
+end tell' ;;
+    Safari) script='tell application "Safari"
+    repeat with w in windows
+        repeat with t in tabs of w
+            if my isMeet(URL of t) then
+                set current tab of w to t
+                set index of w to 1
+                activate
+                return "ok"
+            end if
+        end repeat
+    end repeat
+end tell' ;;
+    esac
+    osa -e "$IS_MEET" -e "$script"
+}
+
+zoom_meeting() {
+    running zoom.us && [ "$(osa -e 'tell application "System Events" to tell process "zoom.us" to return exists (first window whose name starts with "Zoom Meeting" or name starts with "Zoom Webinar")')" = true ]
+}
+
+# The shortcut for each verb, as an AppleScript keystroke clause.
+if zoom_meeting; then
+    focused=us.zoom.xos
+    osa -e 'tell application "zoom.us" to activate' >/dev/null
+    case $verb in
+    mic) keys='keystroke "a" using {command down, shift down}' ;;
+    camera) keys='keystroke "v" using {command down, shift down}' ;;
+    hand) keys='keystroke "y" using {option down}' ;;
+    # Zoom asks before leaving; you confirm on screen.
+    leave) keys='keystroke "w" using {command down}' ;;
+    esac
+else
+    focused=
+    for browser in Dia:company.thebrowser.dia "Google Chrome:com.google.Chrome" Safari:com.apple.Safari; do
+        name=${browser%%:*}
+        if running "$name" && [ "$(meet_tab "$name")" = ok ]; then
+            focused=${browser#*:}
+            break
+        fi
+    done
+    [ -n "$focused" ] || {
+        echo 'meeting: no Zoom meeting or Google Meet tab is open' >&2
+        exit 1
+    }
+    case $verb in
+    mic) keys='keystroke "d" using {command down}' ;;
+    camera) keys='keystroke "e" using {command down}' ;;
+    hand) keys='keystroke "h" using {control down, command down}' ;;
+    # Closing the tab leaves the call.
+    leave) keys='keystroke "w" using {command down}' ;;
+    esac
+fi
+
+out=$(osa -e 'delay 0.2' -e "tell application \"System Events\" to $keys") || {
+    echo "meeting: $out" >&2
+    exit 1
+}
+[ -z "$previous" ] || [ "$previous" = "$focused" ] ||
+    osa -e "tell application id \"$previous\" to activate" >/dev/null
