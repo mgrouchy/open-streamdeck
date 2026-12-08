@@ -22,7 +22,6 @@ Lines marked `FIX` say what to do. In background mode, the controller's messages
 | `check` says a plugin is not installed | Copy the plugin's directory into `~/Library/Application Support/open-streamdeck/plugins/`. |
 | `check` rejects an image | Key images must be 72×72 JPEGs under 64 KiB, rotated 180°. Use the editor's Icon action or the `sips` command in [Profile file format](profile-format.md). |
 | Icons look soft in the editor | The editor previews the 72-pixel panel image enlarged. The deck shows it at native size. |
-| Sleep leaves the backlight on | Known limitation: brightness reports fail on the tested hardware, so sleep only blanks the key faces. |
 
 ## Hardware checklist
 

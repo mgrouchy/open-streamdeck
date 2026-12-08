@@ -20,7 +20,7 @@ The destination must be new; missing parent directories, such as the library on 
 | Folder, parent folder | Resolve `Settings.ProfileUUID` inside the bundle; remember the caller for nested Back. |
 | Switch Profile | An explicit same-device profile UUID resolves to its uniquely matching imported sibling. Import both native profiles into the same library. A missing or duplicate match leaves the current layout active and logs why. |
 | Pin to pages | Fill unoccupied positions from `Pages.Default` on listed pages. An explicit local key wins. |
-| Deck sleep (local) | Blank the key faces. The first new press wakes the deck without executing its binding. Does not put the Mac to sleep. |
+| Deck sleep (local) | Blank the key faces and turn the backlight off. The first new press wakes the deck without executing its binding. Does not put the Mac to sleep. |
 | Hotkey, Apple Music | A single macOS key chord becomes a native `deck:key` binding posted by the `deck-key` helper (about 20 ms, against about 400 ms for `osascript`). The controller must be allowed under Privacy & Security > Accessibility; the first press asks. Play/pause, previous, next, and shuffle use Music scripting, which may need Automation permission. |
 | Open, Website | Open a single supported absolute path or an explicit HTTP(S) URL in the default browser. `MIGRATION.txt` states what each such key launches; review it before running a bundle you did not author. Never evaluate the source as shell code. |
 | Keynote plugin | Play/Stop, Next, Previous, First and Last Slide use the same Keynote scripting commands as the plugin's own script, without its wrap-around at the first and last slide. Needs Automation permission for Keynote. |

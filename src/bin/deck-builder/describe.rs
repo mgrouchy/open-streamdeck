@@ -1,7 +1,7 @@
 use super::{library::child_label, model::Key, shortcut};
 use open_streamdeck::{
     audio::Operation,
-    layout::{Binding, MODIFIERS, plugin_dir, slot_name},
+    layout::{Binding, Light, MODIFIERS, plugin_dir, slot_name},
 };
 use std::path::Path;
 
@@ -248,6 +248,19 @@ pub fn describe(binding: &Binding) -> Described {
                 ""
             };
             said("Type text", "Text", format!("Types “{shown}”{enter}."))
+        }
+        Binding::Brightness(light) => {
+            let (caption, sentence) = match light {
+                Light::Set(level) => (
+                    format!("Brightness {level}%"),
+                    format!("Sets the deck's backlight to {level}%."),
+                ),
+                Light::Step(step) => (
+                    format!("Brightness {step:+}"),
+                    format!("Changes the deck's backlight by {step:+} percentage points."),
+                ),
+            };
+            said(caption.clone(), caption, sentence)
         }
         Binding::Media(key) => {
             let caption = match key {

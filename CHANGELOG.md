@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Brightness: `deck:brightness` sets the backlight (0 to 100, or a +/- step), and deck sleep now turns the backlight off.
+- `deck:text` types text and `deck:media` sends system media keys, both through `deck-key`.
+- Import draws Elgato key titles into the key art, and maps Kolaborate's meeting keys (mic, camera, hand, leave) to the new `meeting` plugin for Google Meet and Zoom when it is installed.
+- Sync no longer reports Elgato's changes to untouched translated keys as your edits; imports record what they wrote in `.deck-imported`.
+- The controller log is also trimmed after presses and reloads, since actions and plugins write to it.
 - `import-profile sync PROFILE` re-imports an Elgato profile in place and keeps hand-made bindings on unchanged slots, matching pages by their Elgato identity.
 - Live plugins run in their own process group and are stopped together with anything they started; previously a helper left running by `live` (as in the `clock` example) outlived every page change.
 - Actions and plugins no longer inherit an ignored SIGHUP. A plugin's long non-`image` output no longer closes its pipe.

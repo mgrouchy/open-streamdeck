@@ -110,6 +110,9 @@ pub struct Active {
     keys: Vec<Key>,
     orphans: Vec<Key>,
     blank: bool,
+    // Backlight percent while awake, and whether the deck still has to be told.
+    brightness: u8,
+    relight: bool,
     playing: bool,
     generation: u32,
     outputs: Vec<Output>,
@@ -136,6 +139,8 @@ impl Active {
             keys,
             orphans: Vec::new(),
             blank: false,
+            brightness: 100,
+            relight: false,
             playing: false,
             generation: 0,
             outputs: Vec::new(),
@@ -342,7 +347,18 @@ impl Active {
             }
         }
         self.blank = !self.blank;
+        self.relight = true;
         changed
+    }
+
+    // The backlight the deck should have: off while blank.
+    pub fn light(&self) -> u8 {
+        if self.blank { 0 } else { self.brightness }
+    }
+
+    // The backlight to send after a press that changed it.
+    pub fn take_light(&mut self) -> Option<u8> {
+        std::mem::take(&mut self.relight).then(|| self.light())
     }
 
     // Some(faces that changed) when the key changed the layout, None when it ran its
@@ -356,6 +372,11 @@ impl Active {
         let binding = self.keys[i].binding();
         if self.blank || binding == Some(Binding::Blank) {
             return Ok(Some(self.toggle_blank()));
+        }
+        if let Some(Binding::Brightness(light)) = binding {
+            self.brightness = light.apply(self.brightness);
+            self.relight = true;
+            return Ok(None);
         }
         let Some(place) = self.destination(binding)? else {
             if let Some(output) = self.keys[i].press(&self.root, i) {
@@ -759,6 +780,30 @@ mod tests {
         assert_eq!(p.face(4), include_bytes!("../example/01.jpg"));
         assert_eq!(p.plugin_line(slot, generation, "image"), 1 << 4);
         assert_eq!(p.face(4), BLANK);
+    }
+
+    #[test]
+    fn brightness_keys_and_sleep_set_the_backlight() {
+        let profile = TempDir::new("mk2-brightness");
+        for (file, action) in [
+            ("01.action", "deck:brightness\n-30"),
+            ("02.action", "deck:brightness\n100"),
+            ("03.action", "deck:blank"),
+        ] {
+            fs::write(profile.join(file), action).unwrap();
+        }
+        let mut p = Active::new(&profile, load(&profile).unwrap()).unwrap();
+        assert_eq!((p.light(), p.take_light()), (100, None));
+        assert_eq!(p.press(0).unwrap(), None);
+        assert_eq!(p.take_light(), Some(70));
+        assert_eq!(p.take_light(), None);
+        p.press(2).unwrap();
+        assert_eq!(p.take_light(), Some(0));
+        // The waking press only wakes, back to the level before sleep.
+        p.press(1).unwrap();
+        assert_eq!(p.take_light(), Some(70));
+        p.press(1).unwrap();
+        assert_eq!(p.take_light(), Some(100));
     }
 
     #[test]

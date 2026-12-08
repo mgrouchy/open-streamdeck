@@ -17,7 +17,6 @@ This is an unofficial project. It is not affiliated with or endorsed by Elgato o
 ## What it does not do
 
 - **No Elgato plugins.** Plugins from Elgato's Marketplace do not run here. If you design in Elgato's app, a key that uses one arrives as an inactive placeholder with its settings kept; only a few common plugins are translated. To make such a key work, [have your coding agent build a small native plugin for it](docs/importing.md#keys-that-use-elgato-plugins), or write [your own](docs/plugins.md#write-your-own-plugin).
-- **No brightness control or backlight sleep.** Sleep blanks the key faces but the backlight stays on.
 - **No dials, touch strips, multi-actions, or automatic profile switching by app.**
 - **Tested on one machine and one deck.** Expect rough edges and please report them.
 

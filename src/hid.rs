@@ -43,6 +43,38 @@ fn display(device: Ref, profile: &Active, changed: u16) -> bool {
     true
 }
 
+// MK.2 feature report 3, command 8: backlight percent. Asynchronous with a timeout, so a
+// deck that never answers costs a log line, not a stalled run loop. The report lives
+// until its callback.
+fn light(device: Ref, percent: u8) {
+    let mut report = Box::new([0u8; 32]);
+    report[..3].copy_from_slice(&[3, 8, percent]);
+    let report = Box::into_raw(report);
+    unsafe {
+        let rc = IOHIDDeviceSetReportWithCallback(
+            device,
+            2, // kIOHIDReportTypeFeature
+            3,
+            report.cast(),
+            32,
+            2.0,
+            lit,
+            report.cast(),
+        );
+        if rc != 0 {
+            drop(Box::from_raw(report));
+            eprintln!("brightness: HID {rc:#x}");
+        }
+    }
+}
+
+extern "C" fn lit(context: Ref, result: i32, _: Ref, _: u32, _: u32, _: *mut u8, _: isize) {
+    drop(unsafe { Box::from_raw(context.cast::<[u8; 32]>()) });
+    if result != 0 {
+        eprintln!("brightness: HID {result:#x}");
+    }
+}
+
 impl Controller {
     fn repaint(&mut self, changed: u16) {
         let changed = if self.stale { u16::MAX } else { changed };
@@ -53,6 +85,14 @@ impl Controller {
             self.stale = false;
             for device in self.devices.keys() {
                 self.stale |= !display(*device, p, changed);
+            }
+        }
+    }
+
+    fn relight(&mut self) {
+        if let Some(level) = self.profile.as_mut().and_then(Active::take_light) {
+            for device in self.devices.keys() {
+                light(*device, level);
             }
         }
     }
@@ -195,6 +235,9 @@ extern "C" fn connected(context: Ref, result: i32, _: Ref, device: Ref) {
         .profile
         .as_ref()
         .is_some_and(|p| !display(device, p, u16::MAX));
+    if let Some(p) = &ctl.profile {
+        light(device, p.light());
+    }
     ctl.devices.insert(device, Buttons::default());
     eprintln!("Stream Deck MK.2 connected");
 }
@@ -237,6 +280,7 @@ extern "C" fn input(
         }
     });
     ctl.repaint(changed.unwrap_or(0));
+    ctl.relight();
     ctl.attach();
     ctl.trim_log();
 }

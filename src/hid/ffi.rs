@@ -98,6 +98,16 @@ unsafe extern "C" {
     pub(super) fn IOHIDManagerUnscheduleFromRunLoop(manager: Ref, run_loop: Ref, mode: Ref);
     pub(super) fn IOHIDManagerOpen(manager: Ref, options: u32) -> i32;
     pub(super) fn IOHIDManagerClose(manager: Ref, options: u32) -> i32;
+    pub(super) fn IOHIDDeviceSetReportWithCallback(
+        device: Ref,
+        kind: u32,
+        id: isize,
+        data: *const u8,
+        length: isize,
+        timeout: f64,
+        callback: ReportCallback,
+        context: Ref,
+    ) -> i32;
     pub(super) fn IOHIDDeviceSetReport(
         device: Ref,
         kind: u32,

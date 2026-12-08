@@ -119,6 +119,32 @@ pub fn plugin_dir(name: &str) -> Option<PathBuf> {
     plugin_name(name).then(|| base.join(name))
 }
 
+// A backlight level in percent, or a signed step from the current one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Light {
+    Set(u8),
+    Step(i8),
+}
+
+impl Light {
+    fn parse(text: &str) -> Option<Self> {
+        if text.starts_with(['+', '-']) {
+            let step: i8 = text.parse().ok()?;
+            ((-100..=100).contains(&step) && step != 0).then_some(Self::Step(step))
+        } else {
+            let level: u8 = text.parse().ok()?;
+            (level <= 100).then_some(Self::Set(level))
+        }
+    }
+
+    pub fn apply(self, level: u8) -> u8 {
+        match self {
+            Self::Set(level) => level,
+            Self::Step(step) => level.saturating_add_signed(step).min(100),
+        }
+    }
+}
+
 // Media key names and their macOS NX_KEYTYPE codes.
 pub const MEDIA_KEYS: [(&str, u32); 6] = [
     ("play", 16),
@@ -170,6 +196,8 @@ pub enum Binding<'a> {
     Text(&'a [String]),
     // A system media key, one of MEDIA_KEYS.
     Media(&'a str),
+    // The deck's backlight.
+    Brightness(Light),
     // "deck:live" when live; args are the lines after the name.
     Plugin {
         name: &'a str,
@@ -209,6 +237,7 @@ impl<'a> Binding<'a> {
             {
                 Self::Text(text)
             }
+            [cmd, level] if cmd == "deck:brightness" => Self::Brightness(Light::parse(level)?),
             [cmd, key] if cmd == "deck:media" && MEDIA_KEYS.iter().any(|(k, _)| k == key) => {
                 Self::Media(key)
             }
@@ -293,6 +322,13 @@ mod tests {
             ),
             ("deck:key\n0", Binding::Key { code: 0, flags: 0 }),
             ("deck:media\nplay", Binding::Media("play")),
+            ("deck:brightness\n0", Binding::Brightness(Light::Set(0))),
+            ("deck:brightness\n100", Binding::Brightness(Light::Set(100))),
+            ("deck:brightness\n+10", Binding::Brightness(Light::Step(10))),
+            (
+                "deck:brightness\n-25",
+                Binding::Brightness(Light::Step(-25)),
+            ),
             ("deck:media\nvolume-down", Binding::Media("volume-down")),
             (
                 "deck:key\n127",
@@ -352,6 +388,14 @@ mod tests {
     }
 
     #[test]
+    fn light_steps_stay_between_off_and_full() {
+        assert_eq!(Light::Set(40).apply(90), 40);
+        assert_eq!(Light::Step(25).apply(90), 100);
+        assert_eq!(Light::Step(-25).apply(10), 0);
+        assert_eq!(Light::Step(-10).apply(50), 40);
+    }
+
+    #[test]
     fn binding_rejects_everything_else() {
         for bad in [
             "",
@@ -371,6 +415,12 @@ mod tests {
             "deck:text\n\n",
             "deck:media",
             "deck:media\nstop",
+            "deck:brightness",
+            "deck:brightness\n101",
+            "deck:brightness\n+0",
+            "deck:brightness\n-101",
+            "deck:brightness\nhalf",
+            "deck:brightness\n50\n60",
             "deck:media\nplay\nnext",
             "deck:folder\npage-02",
             "deck:profile",
