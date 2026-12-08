@@ -23,6 +23,28 @@ use open_streamdeck::{
     report::{self, Row},
 };
 
+// plutil's output for `file`, or None when it fails.
+fn plutil(args: &[&str], file: &Path) -> Option<Vec<u8>> {
+    Command::new("/usr/bin/plutil")
+        .args(args)
+        .arg(file)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| out.stdout)
+}
+
+// Each layout lists the actions the import wrote, as `NN HASH` lines, so a sync can
+// tell an untouched imported key from one the user rebound.
+const IMPORTED: &str = ".deck-imported";
+
+// FNV-1a: stable across builds, unlike std's hasher.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
 // Delegate JSON decoding to the macOS plist utility. No parser or image codec
 // is linked into either binary. Each field lookup is a one-time import cost.
 // plutil reads the private snapshot `file`; errors name the source `origin`.
@@ -41,16 +63,12 @@ impl Manifest {
     }
 
     fn field(&self, path: &str, kind: &str) -> Option<String> {
-        let out = Command::new("/usr/bin/plutil")
-            .args(["-extract", path, "raw", "-expect", kind, "-o", "-"])
-            .arg(&self.file)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
+        let out = plutil(
+            &["-extract", path, "raw", "-expect", kind, "-o", "-"],
+            &self.file,
+        )?;
         // plutil terminates every raw value with exactly one newline; keep any of the value's own.
-        let text = String::from_utf8(out.stdout).ok()?;
+        let text = String::from_utf8(out).ok()?;
         text.strip_suffix('\n').map(str::to_owned)
     }
 
@@ -62,21 +80,14 @@ impl Manifest {
     // Keep an unmapped key's saved definition as data for a later mapping. It may hold
     // plugin credentials, so it is private; a value plutil cannot express as JSON is skipped.
     fn keep_source(&self, key: &str, to: &Path) {
-        let Ok(out) = Command::new("/usr/bin/plutil")
-            .args(["-extract", key, "json", "-o", "-"])
-            .arg(&self.file)
-            .output()
-        else {
-            return;
-        };
-        if out.status.success()
+        if let Some(out) = plutil(&["-extract", key, "json", "-o", "-"], &self.file)
             && let Ok(mut file) = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(to)
         {
-            let _ = file.write_all(&out.stdout);
+            let _ = file.write_all(&out);
         }
     }
 
@@ -513,6 +524,11 @@ impl Importer {
         let mapped = mapping(manifest, key, &id, &mut self.nav);
         if let Some(m) = &mapped {
             fs::write(slot_file(dest, n, "action"), &m.definition)?;
+            let mut list = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dest.join(IMPORTED))?;
+            writeln!(list, "{n:02} {:016x}", fingerprint(m.definition.as_bytes()))?;
         }
         let art = self.art(action, &id, mapped.as_ref(), &slot_file(dest, n, "jpg"));
         let mut row = Row {

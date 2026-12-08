@@ -3,7 +3,6 @@ use std::{
     fmt::{self, Write as _},
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use open_streamdeck::{
@@ -31,6 +30,17 @@ fn origins(profile: &Path) -> BTreeMap<String, Rows> {
             .insert(row.slot, format!("{} {}", row.position, row.id));
     }
     found
+}
+
+// Slot -> fingerprint of the action the import wrote there, for one layout.
+fn imported(layout: &Path) -> BTreeMap<usize, u64> {
+    let text = fs::read_to_string(layout.join(super::IMPORTED)).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let (slot, hash) = line.split_once(' ')?;
+            Some((slot.parse().ok()?, u64::from_str_radix(hash, 16).ok()?))
+        })
+        .collect()
 }
 
 fn layouts(profile: &Path) -> io::Result<Vec<String>> {
@@ -63,17 +73,9 @@ fn settings(file: &Path) -> Settings {
     if !file.is_file() {
         return Settings::Absent;
     }
-    let plutil = |args: &[&str]| {
-        Command::new("/usr/bin/plutil")
-            .args(args)
-            .arg(file)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-    };
-    if let Some(out) = plutil(&["-extract", "Settings", "json", "-o", "-"]) {
-        Settings::Present(out.stdout)
-    } else if plutil(&["-convert", "json", "-o", "/dev/null"]).is_some() {
+    if let Some(out) = super::plutil(&["-extract", "Settings", "json", "-o", "-"], file) {
+        Settings::Present(out)
+    } else if super::plutil(&["-convert", "json", "-o", "/dev/null"], file).is_some() {
         Settings::Present(Vec::new())
     } else {
         Settings::Unreadable
@@ -220,11 +222,17 @@ fn carry_slot<'a>(
     n: usize,
     names: &Names,
     now_in: Option<&'a str>,
+    // The fingerprint of what the import wrote to this slot, if it wrote anything.
+    wrote: Option<u64>,
     unchanged: impl FnOnce() -> bool,
 ) -> io::Result<Option<Outcome<'a>>> {
     let Ok(mine) = fs::read_to_string(slot_file(from, n, "action")) else {
         return Ok(None);
     };
+    // Still the import's own action, so Elgato's current key replaces it without a note.
+    if wrote == Some(super::fingerprint(mine.as_bytes())) {
+        return Ok(None);
+    }
     let action = renamed(&mine, names);
     if let Ok(theirs) = fs::read_to_string(slot_file(to, n, "action")) {
         let same = theirs == mine || matches!(&action, Renamed::Action(a) if *a == theirs);
@@ -256,6 +264,7 @@ fn carry(old: &Path, new: &Path, notes: &mut String) -> io::Result<()> {
     for (layout, target) in &names {
         let (from, to) = (old.join(layout), new.join(target));
         let identified = read_id(&from, PAGE_ID).is_some();
+        let wrote = imported(&from);
         let (before, after) = (
             was.get(layout).unwrap_or(&empty),
             now.get(target).unwrap_or(&empty),
@@ -270,7 +279,16 @@ fn carry(old: &Path, new: &Path, notes: &mut String) -> io::Result<()> {
                         identified,
                     )
             };
-            let Some(outcome) = carry_slot(&from, &to, n, &names, now_in, unchanged)? else {
+            let Some(outcome) = carry_slot(
+                &from,
+                &to,
+                n,
+                &names,
+                now_in,
+                wrote.get(&n).copied(),
+                unchanged,
+            )?
+            else {
                 continue;
             };
             if layout == "." {
@@ -537,6 +555,29 @@ mod tests {
         assert!(f.dest.join(".before-sync/01.action").is_file());
         assert!(!f.dest.join(".before-sync/.before-sync").exists());
         assert!(!f.root.join(".deck.sync").exists());
+    }
+
+    #[test]
+    fn elgato_changes_to_untouched_imported_keys_are_not_blamed_on_the_user() {
+        let f = Fixture::new("imported");
+        f.pages("abc", &["abc"]);
+        let next = r#""1,0":{"UUID":"com.elgato.applemusic.next"}"#;
+        f.page("abc", &format!("{MUSIC},{next}"));
+        super::super::import(&f.source, &f.dest).unwrap();
+        // Elgato changes one mapped key and deletes the other; neither was touched here.
+        f.page("abc", r#""0,1":{"UUID":"com.elgato.applemusic.previous"}"#);
+        let text = sync(&f.dest, Some(&f.source)).unwrap();
+        assert!(
+            text.contains("No hand-made bindings to carry over."),
+            "{text}"
+        );
+        assert!(f.read("06.action").unwrap().contains("previous track"));
+        assert_eq!(f.read("02.action"), None);
+        // A rebound imported key is still the user's.
+        f.bind("06.action", "/bin/mine\n");
+        f.page("abc", MUSIC);
+        let text = sync(&f.dest, Some(&f.source)).unwrap();
+        assert!(text.contains("06: now follows Elgato"), "{text}");
     }
 
     #[test]
