@@ -2,6 +2,8 @@
 mod builtins;
 #[path = "import-profile/sync.rs"]
 mod sync;
+#[path = "import-profile/title.rs"]
+mod title;
 
 use std::{
     collections::BTreeMap,
@@ -530,7 +532,18 @@ impl Importer {
                 .open(dest.join(IMPORTED))?;
             writeln!(list, "{n:02} {:016x}", fingerprint(m.definition.as_bytes()))?;
         }
-        let art = self.art(action, &id, mapped.as_ref(), &slot_file(dest, n, "jpg"));
+        let jpg = slot_file(dest, n, "jpg");
+        let state = manifest
+            .field(&format!("{key}.State"), "integer")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let art = self.art(action, state, &id, mapped.as_ref(), &jpg);
+        // Elgato draws a title over any face, including a key with no icon.
+        let art = match title::Title::read(manifest, key, state) {
+            Some(t) if t.draw(&self.scratch, &jpg).is_ok() => format!("{art} + title"),
+            Some(_) => format!("{art}; title not drawn"),
+            None => art.to_string(),
+        };
         let mut row = Row {
             slot: n,
             position,
@@ -554,12 +567,15 @@ impl Importer {
         Ok(())
     }
 
-    fn art(&self, action: &Action, id: &str, mapped: Option<&Mapping>, jpg: &Path) -> Art {
+    fn art(
+        &self,
+        action: &Action,
+        state: usize,
+        id: &str,
+        mapped: Option<&Mapping>,
+        jpg: &Path,
+    ) -> Art {
         let Action { dir, manifest, key } = action;
-        let state = manifest
-            .field(&format!("{key}.State"), "integer")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
         let custom = manifest
             .field(&format!("{key}.States.{state}.Image"), "string")
             .filter(|s| !s.is_empty());
